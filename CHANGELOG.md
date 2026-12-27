@@ -6,6 +6,58 @@ All notable changes to QODA are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+- New look in three designs, chosen beside the language and changed at once: **Graphite** (default),
+  **Studio** and **Light**. Each has its own typeface, colours and waterfall; every control is in
+  the same place in all of them. The transmitter window has them too.
+- Larger readouts, folding sections, a media bar under the video and icons. QODA brings its own
+  typefaces (IBM Plex Sans, Barlow, Source Sans 3), so it looks the same on Windows and Linux.
+- **Show all** shows every broadcast in the spectrum at once, side by side: pictures come and go with
+  the broadcasts, a click moves the sound, the recording and the details to another one, and a
+  double click enlarges it. `--all` starts QODA this way.
+- **Signal** tab: SNR with the margin above what the MODCOD needs and its last two minutes, and
+  plain-language warnings: samples lost between the receiver and the computer, or packets already
+  missing in the broadcast itself.
+- **Stations** tab: a log of the stations received (call sign, frequency, symbol rate, MODCOD,
+  best SNR, first and last time), saved as `stations.csv` next to the settings.
+- Snapshots of the video (PNG) and recording of the broadcast as a transport stream (`.ts`).
+- Plays IQ recordings in the window: from the menu, by dropping the file, or as an argument.
+- **Find receivers** looks for Pluto/LibreSDR on USB, at 192.168.2.1 and in the local network.
+- A Pluto/LibreSDR that got a new network address is looked for and started by itself; if no
+  receiver answers, the window says so instead of only the status bar.
+- AV1 video, which FFmpeg writes into a transport stream but does not find there again: QODA takes
+  it out of the stream itself, as packed by FFmpeg (OBS...) and as in AOM's specification.
+- SDRplay RSP receivers (RSP1 first of all), with their own gain steps, filters and sample rates.
+  They need SDRplay's API from sdrplay.com. Tested only with a simulated RSP1 so far, not with a
+  real one.
+- Mute (button or M); Esc leaves the full screen.
+- `--start` and `--watch <MHz>` start the receiver, and watch a broadcast, from the command line.
+- The receiver, sample rate, gain, frequency and symbol rate used last are remembered.
+
+### Changed
+- Pressing Watch in the wideband view keeps the whole transponder on screen when the link to the
+  receiver keeps up; it lowers the sample rate only when samples are being lost.
+- The spectrum has twice the resolution.
+- The first picture of a broadcast comes sooner: FFmpeg no longer throws away the first key frame.
+- At 10 MS/s the beacon was sometimes measured at 3 dB or not found at all, which made weaker
+  stations look stronger than it.
+- Names of neighbouring stations above the spectrum move aside instead of being left out.
+- When another station takes over a frequency, QODA locks on it and shows its picture and name;
+  the last picture of the station before used to stay there, frozen. After a break of a few
+  seconds the same station is found again too.
+- More room against short delays at high sample rates: the spectrum is computed in a thread of its
+  own, and the Pluto keeps up to 0.4 s of samples at 10 MS/s instead of 0.03 s. A computer whose processor is fully loaded by other
+  programs still loses samples at 12 MS/s; the status bar now says so.
+
+### Fixed
+- Clicking another broadcast in the spectrum while watching selected it but went on decoding the
+  old one; now the decoder moves to it. A click beside the signals changes nothing while watching.
+- A FIR filter left on in the Pluto by another program is switched off.
+- Windows: with an installed PothosSDR, DLLs of the same name from other programs in `PATH`
+  (SatDump, WSJT-X...) kept the RTL-SDR and other modules from loading, brought up error dialogs
+  and could crash the program at the start.
+- `ffplay` no longer stays behind when QODA is closed abruptly.
+
 ## [0.2.2] - 2026-11-07
 
 ### Added

@@ -25,6 +25,7 @@ install -Dm644 tools/linux/60-qoda-sdr.rules "$root/usr/lib/udev/rules.d/60-qoda
 install -Dm644 README.md "$root/usr/share/doc/qoda/README.md"
 install -Dm644 CHANGELOG.md "$root/usr/share/doc/qoda/CHANGELOG.md"
 install -Dm644 LICENSE "$root/usr/share/doc/qoda/copyright"
+install -Dm644 -t "$root/usr/share/doc/qoda/fonts" assets/fonts/OFL-*.txt
 strip "$root/usr/bin/qoda" "$root/usr/bin/qoda-analyze" "$root/usr/bin/qoda-tx" "$root/usr/bin/qoda-tx-gui"
 
 # .deb: shared library dependencies come from dpkg-shlibdeps; libraries that are loaded at run time
@@ -72,6 +73,7 @@ tree="$dist/linux/$name"
 mkdir -p "$tree"
 cp "$root/usr/bin/qoda" "$root/usr/bin/qoda-analyze" "$root/usr/bin/qoda-tx" "$root/usr/bin/qoda-tx-gui" tools/linux/qoda.desktop \
     tools/linux/60-qoda-sdr.rules assets/qoda-logo.svg README.md CHANGELOG.md LICENSE "$tree/"
+cp -r "$root/usr/share/doc/qoda/fonts" "$tree/font-licenses"
 cat > "$tree/INSTALL.txt" <<'EOF'
 QODA for Linux (x86_64)
 

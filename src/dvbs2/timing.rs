@@ -58,6 +58,11 @@ impl TimingRecovery {
         self.sps + self.integ
     }
 
+    /// Back to the nominal symbol period.
+    pub fn restart(&mut self) {
+        self.integ = 0.0;
+    }
+
     /// `x`: matched-filtered samples near unit power.
     /// Produced symbols are appended to `out`.
     pub fn process(&mut self, x: &[Complex<f32>], out: &mut Vec<Complex<f32>>) {

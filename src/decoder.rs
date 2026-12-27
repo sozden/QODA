@@ -3,10 +3,12 @@
 //! and played by a windowless ffplay.
 //!
 //! ffmpeg decodes the TS into fixed-size raw RGBA frames, which the UI shows as a
-//! texture. The decoder never waits for a player: writes happen on separate
+//! texture. AV1, which ffmpeg does not find in a TS, is taken out of it here. The decoder never waits for a player: writes happen on separate
 //! threads, and when a queue is full a TS chunk is dropped, never IQ.
 
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -14,9 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use num_complex::Complex;
+use qoda::av1;
 use qoda::dvbs2::receiver::{Receiver as DvbReceiver, ReceiverConfig, ReceiverStats};
 
 use qoda::monitor::{Monitor, MonitorConfig};
+use qoda::tsinfo::{self, ServiceInfo};
 
 /// Maximum number of IQ blocks that may wait between the SDR and the decoder.
 const QUEUE_BLOCKS: usize = 64;
@@ -25,6 +29,10 @@ const TS_QUEUE_CHUNKS: usize = 1024;
 /// Frame size produced by ffmpeg; the picture is fitted keeping its aspect ratio.
 pub const VIDEO_WIDTH: usize = 1280;
 pub const VIDEO_HEIGHT: usize = 720;
+/// The same for the small pictures shown side by side.
+const SMALL_SIZE: [usize; 2] = [640, 360];
+/// LDPC threads of a decoder beside the watched one.
+const SMALL_LDPC_WORKERS: usize = 2;
 
 /// Player problems; the UI turns them into text in its own language.
 #[derive(Debug, Clone)]
@@ -46,103 +54,331 @@ pub struct DecoderStatus {
 /// Last decoded video frame.
 pub struct VideoFrame {
     pub rgba: Vec<u8>,
+    /// Width and height.
+    pub size: [usize; 2],
     /// Increases with every new frame; the UI updates the texture only when it changes.
     pub seq: u64,
 }
 
 /// Handle to the running decoder. Dropping it shuts down the decoder and the players.
 pub struct Decoder {
-    pub iq: SyncSender<Vec<Complex<f32>>>,
+    pub iq: SyncSender<Arc<Vec<Complex<f32>>>>,
     pub status: Arc<Mutex<DecoderStatus>>,
     /// IQ blocks dropped on the SDR side because the decoder could not keep up.
     pub dropped: Arc<AtomicU64>,
     pub video: Arc<Mutex<Option<VideoFrame>>>,
+    role: Arc<Mutex<Role>>,
 }
 
-/// If `audio` is None no audio player is started; if `monitor` is None nothing is sent over UDP.
+/// What a decoder delivers; it can change while the decoder runs.
+#[derive(Clone, Default)]
+struct Role {
+    /// The watched broadcast: with sound, recording and monitor output. The others are silent.
+    main: bool,
+    /// Full-size picture.
+    large: bool,
+    monitor: Option<MonitorConfig>,
+    /// Increases with every change.
+    version: u32,
+}
+
+impl Decoder {
+    fn change(&self, f: impl FnOnce(&mut Role)) {
+        let mut role = self.role.lock().unwrap();
+        f(&mut role);
+        role.version += 1;
+    }
+
+    /// Sound, recording and monitor output come from this decoder from now on.
+    pub fn make_main(&self, monitor: Option<MonitorConfig>) {
+        self.change(|r| (r.main, r.monitor) = (true, monitor));
+    }
+
+    /// Only the picture goes on.
+    pub fn release(&self) {
+        self.change(|r| (r.main, r.monitor) = (false, None));
+    }
+
+    /// Full-size picture; it starts at the broadcast's next key frame.
+    pub fn enlarge(&self) {
+        if !self.role.lock().unwrap().large {
+            self.change(|r| r.large = true);
+        }
+    }
+}
+
+/// Writes the received TS to a file while a recording runs. Shared with the UI so a recording
+/// goes on when the decoder restarts (e.g. for the automatic frequency correction).
+#[derive(Default)]
+pub struct TsRecorder {
+    file: Mutex<Option<(PathBuf, BufWriter<File>)>>,
+    bytes: AtomicU64,
+}
+
+impl TsRecorder {
+    pub fn start(&self, path: PathBuf) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = BufWriter::new(File::create(&path)?);
+        self.bytes.store(0, Ordering::Relaxed);
+        *self.file.lock().unwrap() = Some((path, file));
+        Ok(())
+    }
+
+    /// Ends the recording and returns its path.
+    pub fn stop(&self) -> Option<PathBuf> {
+        let (path, mut file) = self.file.lock().unwrap().take()?;
+        let _ = file.flush();
+        Some(path)
+    }
+
+    /// Bytes written so far; None when not recording.
+    pub fn progress(&self) -> Option<u64> {
+        self.file.lock().unwrap().is_some().then(|| self.bytes.load(Ordering::Relaxed))
+    }
+
+    fn write(&self, ts: &[u8]) {
+        let mut file = self.file.lock().unwrap();
+        let Some((_, f)) = file.as_mut() else { return };
+        if f.write_all(ts).is_ok() {
+            self.bytes.fetch_add(ts.len() as u64, Ordering::Relaxed);
+        } else {
+            // The disk is full or gone; the UI sees the recording end.
+            *file = None;
+        }
+    }
+}
+
+/// Starts a decoder. The `main` one is the watched broadcast, with sound, recording, monitor output
+/// (unless None) and a full-size picture; another one only delivers a small picture.
 /// `notify` is called on every new frame.
 pub fn spawn(
     cfg: ReceiverConfig,
-    audio: Option<Arc<AudioControl>>,
+    main: bool,
+    audio: Arc<AudioControl>,
     monitor: Option<MonitorConfig>,
-    notify: impl Fn() + Send + 'static,
+    recorder: Arc<TsRecorder>,
+    notify: impl Fn() + Send + Sync + 'static,
 ) -> Decoder {
     let (tx, rx) = sync_channel(QUEUE_BLOCKS);
     let status = Arc::new(Mutex::new(DecoderStatus::default()));
     let video = Arc::new(Mutex::new(None));
-    let (s, v) = (Arc::clone(&status), Arc::clone(&video));
-    thread::spawn(move || run(cfg, audio, monitor, rx, s, v, notify));
-    Decoder { iq: tx, status, dropped: Arc::new(AtomicU64::new(0)), video }
+    let role = Arc::new(Mutex::new(Role { main, large: main, monitor, version: 1 }));
+    let receiver = if main { DvbReceiver::new(cfg) } else { DvbReceiver::with_ldpc_workers(cfg, SMALL_LDPC_WORKERS) };
+    let mut outputs = Outputs {
+        audio_control: audio,
+        recorder,
+        notify: Arc::new(notify),
+        status: Arc::clone(&status),
+        frames: Arc::clone(&video),
+        role: Role::default(),
+        video: None,
+        av1: None,
+        audio: None,
+        monitor: None,
+        playing: None,
+    };
+    let wanted = Arc::clone(&role);
+    thread::spawn(move || run(receiver, rx, &wanted, &mut outputs));
+    Decoder { iq: tx, status, dropped: Arc::new(AtomicU64::new(0)), video, role }
 }
 
-fn run(
-    cfg: ReceiverConfig,
-    audio: Option<Arc<AudioControl>>,
-    monitor: Option<MonitorConfig>,
-    rx: Receiver<Vec<Complex<f32>>>,
-    status: Arc<Mutex<DecoderStatus>>,
-    video: Arc<Mutex<Option<VideoFrame>>>,
-    notify: impl Fn() + Send + 'static,
-) {
-    let mut receiver = DvbReceiver::new(cfg);
-    let mut monitor = monitor.and_then(|m| Monitor::new(m).ok());
-    let mut sinks: Vec<SyncSender<Arc<Vec<u8>>>> = Vec::new();
-    let mut children: Vec<Child> = Vec::new();
-
-    match start_video(Arc::clone(&video), notify) {
-        Ok((child, stdin)) => {
-            sinks.push(spawn_writer(stdin, Arc::clone(&status)));
-            children.push(child);
-        }
-        Err(e) => status.lock().unwrap().player = Some(e),
-    }
-    if let Some(control) = audio {
-        match start_audio(control) {
-            Ok((procs, stdin)) => {
-                sinks.push(spawn_writer(stdin, Arc::clone(&status)));
-                children.extend(procs);
-            }
-            Err(e) => status.lock().unwrap().player = Some(e),
-        }
-    }
-
+fn run(mut receiver: DvbReceiver, rx: Receiver<Arc<Vec<Complex<f32>>>>, wanted: &Mutex<Role>, outputs: &mut Outputs) {
     let mut ts = Vec::new();
     let mut ts_dropped = 0u64;
-    while let Ok(block) = rx.recv() {
+    loop {
+        let role = wanted.lock().unwrap().clone();
+        outputs.apply(role);
+        let Ok(block) = rx.recv() else { return };
         ts.clear();
         receiver.process(&block, &mut ts);
         if !ts.is_empty() {
-            let chunk = Arc::new(ts.clone());
-            for sink in &sinks {
-                if let Err(TrySendError::Full(_)) = sink.try_send(Arc::clone(&chunk)) {
-                    ts_dropped += 1;
-                }
-            }
-            if let Some(m) = &mut monitor {
-                m.send_ts(&ts);
-            }
+            outputs.follow_station(&receiver.stats);
+            ts_dropped += outputs.send(&ts);
         }
-        if let Some(m) = &mut monitor {
+        if let Some(m) = &mut outputs.monitor {
             m.maybe_send_telemetry(&receiver.stats);
         }
-        let mut st = status.lock().unwrap();
+        let mut st = outputs.status.lock().unwrap();
         st.stats = receiver.stats.clone();
         st.ts_dropped = ts_dropped;
     }
-    drop(sinks);
-    for mut child in children {
-        let _ = child.kill();
-        let _ = child.wait();
+}
+
+/// Where the TS of a decoder goes.
+struct Outputs {
+    audio_control: Arc<AudioControl>,
+    recorder: Arc<TsRecorder>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+    status: Arc<Mutex<DecoderStatus>>,
+    frames: Arc<Mutex<Option<VideoFrame>>>,
+    /// The role the outputs below were set up for.
+    role: Role,
+    video: Option<Player>,
+    /// Takes the video out of the TS if it is AV1; otherwise the player gets the whole TS.
+    av1: Option<av1::Demuxer>,
+    audio: Option<Player>,
+    monitor: Option<Monitor>,
+    /// The station the players were started for, and the receiver's count of broadcasts then.
+    playing: Option<(ServiceInfo, u32)>,
+}
+
+impl Outputs {
+    /// Starts and stops players as the role asks for.
+    fn apply(&mut self, wanted: Role) {
+        if wanted.version == self.role.version {
+            return;
+        }
+        let first = self.role.version == 0;
+        if first || wanted.large != self.role.large {
+            self.start_video(wanted.large);
+        }
+        if first || wanted.main != self.role.main {
+            self.start_audio(wanted.main);
+        }
+        self.monitor = wanted.monitor.clone().and_then(|m| Monitor::new(m).ok());
+        self.role = wanted;
+    }
+
+    fn start_video(&mut self, large: bool) {
+        let size = if large { [VIDEO_WIDTH, VIDEO_HEIGHT] } else { SMALL_SIZE };
+        // The old player ends first, so that no late frame of it follows the new ones.
+        self.video = None;
+        let format = self.av1.as_mut().map(|a| {
+            a.restart();
+            "ivf"
+        });
+        let started = start_video(size, format, Arc::clone(&self.frames), Arc::clone(&self.notify));
+        self.video = self.player(started.map(|(child, stdin)| (vec![child], stdin)));
+    }
+
+    fn start_audio(&mut self, on: bool) {
+        self.audio = None;
+        if on {
+            let started = start_audio(Arc::clone(&self.audio_control));
+            self.audio = self.player(started);
+        }
+    }
+
+    /// Keeps the players right for the station received: after a break another one, with other
+    /// formats, may have taken the frequency.
+    fn follow_station(&mut self, stats: &ReceiverStats) {
+        let service = &stats.service;
+        // The stream list comes a moment after the lock, the name after that.
+        if service.streams.is_empty() {
+            return;
+        }
+        // AV1 the PMT does not announce is recognized a little later still.
+        let undecided = |a: &av1::Demuxer| service.av1.is_none() && service.streams.contains(&(a.pid(), tsinfo::PRIVATE_PES));
+        if !self.av1.as_ref().is_some_and(undecided) {
+            self.follow_video(service.av1);
+        }
+        if service.name.is_none() {
+            return;
+        }
+        match &self.playing {
+            Some((_, broadcast)) if *broadcast == stats.broadcasts => {}
+            Some((known, _)) if known.name == service.name && known.streams == service.streams => {
+                self.playing = Some((service.clone(), stats.broadcasts));
+            }
+            known => {
+                if known.is_some() {
+                    self.status.lock().unwrap().player = None;
+                    self.start_video(self.role.large);
+                    self.start_audio(self.role.main);
+                }
+                self.playing = Some((service.clone(), stats.broadcasts));
+            }
+        }
+    }
+
+    /// Changes the player when the video turns out to be AV1 (on this PID) or no longer is.
+    fn follow_video(&mut self, av1: Option<u16>) {
+        if av1 == self.av1.as_ref().map(|a| a.pid()) {
+            return;
+        }
+        self.av1 = av1.map(av1::Demuxer::new);
+        self.start_video(self.role.large);
+        // The one before may have given up on video it does not know.
+        let mut status = self.status.lock().unwrap();
+        if matches!(status.player, Some(PlayerIssue::Closed)) {
+            status.player = None;
+        }
+    }
+
+    fn player(&self, started: Result<(Vec<Child>, ChildStdin), PlayerIssue>) -> Option<Player> {
+        match started {
+            Ok((children, stdin)) => Some(Player::new(children, stdin, Arc::clone(&self.status))),
+            Err(e) => {
+                self.status.lock().unwrap().player = Some(e);
+                None
+            }
+        }
+    }
+
+    /// Passes on the TS; returns the number of chunks players could not take.
+    fn send(&mut self, ts: &[u8]) -> u64 {
+        if self.role.main {
+            self.recorder.write(ts);
+        }
+        let chunk = Arc::new(ts.to_vec());
+        let video_chunk = match &mut self.av1 {
+            Some(demuxer) => {
+                let mut ivf = Vec::new();
+                demuxer.push(ts, &mut ivf);
+                Arc::new(ivf)
+            }
+            None => Arc::clone(&chunk),
+        };
+        let dropped = [(&self.video, video_chunk), (&self.audio, chunk)]
+            .into_iter()
+            .filter(|(player, chunk)| {
+                let Some(p) = player else { return false };
+                !chunk.is_empty() && matches!(p.sink.try_send(Arc::clone(chunk)), Err(TrySendError::Full(_)))
+            })
+            .count();
+        if let Some(m) = &mut self.monitor {
+            m.send_ts(ts);
+        }
+        dropped as u64
+    }
+}
+
+/// Player processes fed with the TS; they end when it is dropped.
+struct Player {
+    sink: SyncSender<Arc<Vec<u8>>>,
+    children: Vec<Child>,
+    /// Ended on purpose, not by itself.
+    ending: Arc<AtomicBool>,
+}
+
+impl Player {
+    fn new(children: Vec<Child>, stdin: ChildStdin, status: Arc<Mutex<DecoderStatus>>) -> Self {
+        let ending = Arc::new(AtomicBool::new(false));
+        Self { sink: spawn_writer(stdin, status, Arc::clone(&ending)), children, ending }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.ending.store(true, Ordering::Relaxed);
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
 /// Thread that writes TS chunks to a player's standard input.
-fn spawn_writer(mut stdin: ChildStdin, status: Arc<Mutex<DecoderStatus>>) -> SyncSender<Arc<Vec<u8>>> {
+fn spawn_writer(mut stdin: ChildStdin, status: Arc<Mutex<DecoderStatus>>, ending: Arc<AtomicBool>) -> SyncSender<Arc<Vec<u8>>> {
     let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(TS_QUEUE_CHUNKS);
     thread::spawn(move || {
         while let Ok(chunk) = rx.recv() {
             if stdin.write_all(&chunk).is_err() {
-                status.lock().unwrap().player = Some(PlayerIssue::Closed);
+                if !ending.load(Ordering::Relaxed) {
+                    status.lock().unwrap().player = Some(PlayerIssue::Closed);
+                }
                 break;
             }
         }
@@ -152,21 +388,28 @@ fn spawn_writer(mut stdin: ChildStdin, status: Arc<Mutex<DecoderStatus>>) -> Syn
     tx
 }
 
-/// Starts ffmpeg to produce raw RGBA frames from the TS and sets up the thread
-/// that reads the frames.
+/// Starts ffmpeg to produce raw RGBA frames from the TS, or from the given ffmpeg input
+/// format, and sets up the thread that reads the frames.
 fn start_video(
+    [width, height]: [usize; 2],
+    format: Option<&str>,
     video: Arc<Mutex<Option<VideoFrame>>>,
-    notify: impl Fn() + Send + 'static,
+    notify: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(Child, ChildStdin), PlayerIssue> {
     let exe = find_ffmpeg_tool("ffmpeg").ok_or(PlayerIssue::FfmpegMissing)?;
     let filter = format!(
-        "scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:force_original_aspect_ratio=decrease,\
-         pad={VIDEO_WIDTH}:{VIDEO_HEIGHT}:(ow-iw)/2:(oh-ih)/2"
+        "scale={width}:{height}:force_original_aspect_ratio=decrease,\
+         pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
     );
     let mut child = background(Command::new(exe))
-        .args(["-hide_banner", "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"])
-        .args(["-probesize", "500000", "-analyzeduration", "1000000", "-i", "-"])
-        .args(["-an", "-sn", "-vf", &filter, "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+        // Not "-fflags nobuffer": it throws away what was read while looking at the stream, often
+        // with the first key frame. The pictures kept are shown at once and cause no lasting delay.
+        .args(["-hide_banner", "-loglevel", "error", "-flags", "low_delay"])
+        .args(match format {
+            Some(f) => vec!["-f", f],
+            None => vec!["-probesize", "500000", "-analyzeduration", "1000000"],
+        })
+        .args(["-i", "-", "-an", "-sn", "-vf", &filter, "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -175,14 +418,16 @@ fn start_video(
     let stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
     thread::spawn(move || {
-        let mut seq = 0;
         loop {
-            let mut rgba = vec![0u8; VIDEO_WIDTH * VIDEO_HEIGHT * 4];
+            let mut rgba = vec![0u8; width * height * 4];
             if stdout.read_exact(&mut rgba).is_err() {
                 return;
             }
-            seq += 1;
-            *video.lock().unwrap() = Some(VideoFrame { rgba, seq });
+            let mut last = video.lock().unwrap();
+            // The count goes on when the picture size changes.
+            let seq = last.as_ref().map_or(0, |f| f.seq) + 1;
+            *last = Some(VideoFrame { rgba, size: [width, height], seq });
+            drop(last);
             notify();
         }
     });
@@ -195,11 +440,22 @@ pub struct AudioControl {
     volume: AtomicU32,
     /// Keeps the loudness near `AUTO_TARGET`.
     auto_level: AtomicBool,
+    muted: AtomicBool,
 }
 
 impl AudioControl {
-    pub fn new(volume: f32, auto_level: bool) -> Self {
-        Self { volume: AtomicU32::new(volume.to_bits()), auto_level: AtomicBool::new(auto_level) }
+    pub fn new(volume: f32, auto_level: bool, muted: bool) -> Self {
+        Self {
+            volume: AtomicU32::new(volume.to_bits()),
+            auto_level: AtomicBool::new(auto_level),
+            muted: AtomicBool::new(muted),
+        }
+    }
+    pub fn muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+    pub fn set_muted(&self, on: bool) {
+        self.muted.store(on, Ordering::Relaxed);
     }
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume.load(Ordering::Relaxed))
@@ -279,7 +535,8 @@ fn start_audio(control: Arc<AudioControl>) -> Result<(Vec<Child>, ChildStdin), P
         .spawn()
         .map_err(|e| PlayerIssue::StartFailed { program: "ffmpeg", error: e.to_string() })?;
     let mut player = match background(Command::new(ffplay))
-        .args(["-hide_banner", "-loglevel", "error", "-nodisp", "-infbuf"])
+        // It ends with its input, so it does not stay behind if QODA is closed abruptly.
+        .args(["-hide_banner", "-loglevel", "error", "-nodisp", "-autoexit", "-infbuf"])
         .args(["-f", "s16le", "-ch_layout", "stereo", "-sample_rate", "48000", "-i", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -302,7 +559,7 @@ fn start_audio(control: Arc<AudioControl>) -> Result<(Vec<Child>, ChildStdin), P
             if pcm_in.read_exact(&mut buf).is_err() {
                 return;
             }
-            let volume = control.volume();
+            let volume = if control.muted() { 0.0 } else { control.volume() };
             let auto_on = control.auto_level();
             // Interleaved stereo: one gain per frame of two samples.
             for frame in buf.chunks_exact_mut(4) {

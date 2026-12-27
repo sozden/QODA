@@ -4,13 +4,28 @@
 //! and only these devices are unavailable. The libiio 0.x C API is used (on Windows
 //! the `libiio.dll` that comes with PothosSDR, on Linux `libiio.so.0`).
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::net::{IpAddr, Ipv4Addr, TcpStream, UdpSocket};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use libloading::Library;
 use num_complex::Complex;
 
-/// Number of samples read per transfer (~27 ms at 2.4 MS/s).
+/// Start of the error for an address where no receiver answers.
+pub const NO_ANSWER: &str = "could not connect to";
+
+/// Least number of samples read per transfer (~27 ms at 2.4 MS/s).
 const BUFFER_SAMPLES: usize = 65_536;
+/// Most samples per transfer: 1 MB, 16 MB for the whole queue.
+const MAX_BUFFER_SAMPLES: usize = 262_144;
+/// Transfers take about this long (seconds) at high sample rates too.
+const TRANSFER_TIME: f64 = 0.0275;
+/// Transfers the device queues while the computer is busy. A single transfer over the network was
+/// seen to take up to 0.18 s, so the queue has to hold more than that.
+const KERNEL_BUFFERS: u32 = 16;
+/// TCP port of the libiio server on a Pluto or LibreSDR.
+const IIOD_PORT: u16 = 30_431;
 /// The AD9361 ADC is 12-bit; samples arrive in the ±2048 range.
 const FULL_SCALE: f32 = 2048.0;
 
@@ -34,6 +49,15 @@ struct Api {
     attr_read: unsafe extern "C" fn(Ptr, *const c_char, *mut c_char, usize) -> isize,
     device_attr_write: unsafe extern "C" fn(Ptr, *const c_char, *const c_char) -> isize,
     device_attr_read: unsafe extern "C" fn(Ptr, *const c_char, *mut c_char, usize) -> isize,
+    set_kernel_buffers: unsafe extern "C" fn(Ptr, u32) -> i32,
+    reg_read: unsafe extern "C" fn(Ptr, u32, *mut u32) -> i32,
+    reg_write: unsafe extern "C" fn(Ptr, u32, u32) -> i32,
+    context_attr: unsafe extern "C" fn(Ptr, *const c_char) -> *const c_char,
+    create_scan: unsafe extern "C" fn(*const c_char, u32) -> Ptr,
+    scan_destroy: unsafe extern "C" fn(Ptr),
+    scan_list: unsafe extern "C" fn(Ptr, *mut *mut Ptr) -> isize,
+    scan_list_free: unsafe extern "C" fn(*mut Ptr),
+    info_uri: unsafe extern "C" fn(Ptr) -> *const c_char,
     // The library must stay open as long as the function pointers are valid.
     _lib: Library,
 }
@@ -80,6 +104,15 @@ impl Api {
                 attr_read: sym!("iio_channel_attr_read"),
                 device_attr_write: sym!("iio_device_attr_write"),
                 device_attr_read: sym!("iio_device_attr_read"),
+                set_kernel_buffers: sym!("iio_device_set_kernel_buffers_count"),
+                reg_read: sym!("iio_device_reg_read"),
+                reg_write: sym!("iio_device_reg_write"),
+                context_attr: sym!("iio_context_get_attr_value"),
+                create_scan: sym!("iio_create_scan_context"),
+                scan_destroy: sym!("iio_scan_context_destroy"),
+                scan_list: sym!("iio_scan_context_get_info_list"),
+                scan_list_free: sym!("iio_context_info_list_free"),
+                info_uri: sym!("iio_context_info_get_uri"),
                 _lib: lib,
             })
         }
@@ -89,6 +122,119 @@ impl Api {
 /// Whether libiio can be loaded (for diagnostics).
 pub fn library_status() -> Result<(), String> {
     Api::load().map(|_| ())
+}
+
+/// A Pluto or LibreSDR found by [`discover`].
+pub struct Found {
+    pub uri: String,
+    /// The device's own model name, e.g. "Analog Devices PlutoSDR Rev.C (Z7010-AD9363A)".
+    pub model: String,
+}
+
+/// Looks for AD9361 radios on USB and at the Pluto's factory address; with `network` also at
+/// every address of this computer's /24 network, on the libiio port. Takes about 2 s.
+pub fn discover(network: bool) -> Result<Vec<Found>, String> {
+    let api = Api::load()?;
+    let mut uris = usb_uris(&api);
+    uris.extend(open_hosts(network).into_iter().map(|ip| format!("ip:{ip}")));
+    let mut found: Vec<Found> = Vec::new();
+    for uri in uris {
+        unsafe {
+            let context = (api.create_context)(cstr(&uri).as_ptr());
+            if context.is_null() {
+                continue;
+            }
+            if !(api.find_device)(context, cstr("ad9361-phy").as_ptr()).is_null() {
+                let model = (api.context_attr)(context, cstr("hw_model").as_ptr());
+                let model = if model.is_null() { "AD9361".into() } else { CStr::from_ptr(model).to_string_lossy().into_owned() };
+                found.push(Found { uri, model });
+            }
+            (api.context_destroy)(context);
+        }
+    }
+    Ok(found)
+}
+
+fn usb_uris(api: &Api) -> Vec<String> {
+    unsafe {
+        let scan = (api.create_scan)(cstr("usb").as_ptr(), 0);
+        if scan.is_null() {
+            return Vec::new();
+        }
+        let mut list: *mut Ptr = std::ptr::null_mut();
+        let n = (api.scan_list)(scan, &mut list);
+        let uris = (0..n.max(0))
+            .map(|i| CStr::from_ptr((api.info_uri)(*list.offset(i))).to_string_lossy().into_owned())
+            .collect();
+        if n >= 0 {
+            (api.scan_list_free)(list);
+        }
+        (api.scan_destroy)(scan);
+        uris
+    }
+}
+
+/// Addresses that accept connections on the libiio port; see [`discover`].
+fn open_hosts(network: bool) -> Vec<Ipv4Addr> {
+    // Connecting a UDP socket sends nothing; it only picks the interface the address is reached by.
+    let own_address = |target: &str| {
+        let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect((target, 9)).ok()?;
+        match socket.local_addr().ok()?.ip() {
+            IpAddr::V4(ip) if ip.is_private() => Some(ip),
+            _ => None,
+        }
+    };
+    let pluto = Ipv4Addr::new(192, 168, 2, 1);
+    let mut hosts = vec![pluto];
+    // The computer's own networks: the one with the default route and the Pluto's, if any.
+    let own = if network { [own_address("8.8.8.8"), own_address("192.168.2.1")] } else { [None, None] };
+    for own in own.into_iter().flatten() {
+        let [a, b, c, d] = own.octets();
+        hosts.extend((1..=254).filter(|&x| x != d).map(|x| Ipv4Addr::new(a, b, c, x)));
+    }
+    hosts.sort();
+    hosts.dedup();
+    let open = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for chunk in hosts.chunks(4) {
+            let open = &open;
+            s.spawn(move || {
+                for &ip in chunk {
+                    if TcpStream::connect_timeout(&(ip, IIOD_PORT).into(), Duration::from_millis(400)).is_ok() {
+                        open.lock().unwrap().push(ip);
+                    }
+                }
+            });
+        }
+    });
+    let mut open = open.into_inner().unwrap();
+    open.sort();
+    open
+}
+
+/// Samples per transfer at a sample rate, in steps of two.
+fn transfer_samples(rate: f64) -> usize {
+    let mut samples = BUFFER_SAMPLES;
+    while samples < MAX_BUFFER_SAMPLES && (samples * 2) as f64 <= rate * TRANSFER_TIME {
+        samples *= 2;
+    }
+    samples
+}
+
+/// Null if the receiver is in use by another program.
+unsafe fn create_rx_buffer(api: &Api, rx: Ptr, samples: usize, queue: u32) -> Ptr {
+    // A device short of memory may manage with less, or with libiio's default queue.
+    for (samples, queue) in [(samples, queue), (BUFFER_SAMPLES, KERNEL_BUFFERS), (BUFFER_SAMPLES, 4)] {
+        unsafe {
+            (api.set_kernel_buffers)(rx, queue);
+            let buffer = (api.create_buffer)(rx, samples, false);
+            if !buffer.is_null() {
+                return buffer;
+            }
+        }
+    }
+    std::ptr::null_mut()
 }
 
 fn cstr(s: &str) -> CString {
@@ -103,7 +249,12 @@ pub struct IioRadio {
     rx_config: Ptr,
     /// The RX_LO channel of ad9361-phy.
     rx_lo: Ptr,
+    /// The FPGA's receive core, which delivers the samples.
+    rx: Ptr,
     buffer: Ptr,
+    /// Samples per transfer asked for, and whether they follow the sample rate.
+    transfer: usize,
+    follow_rate: bool,
     pending: Vec<Complex<f32>>,
     position: usize,
 }
@@ -114,11 +265,18 @@ unsafe impl Send for IioRadio {}
 impl IioRadio {
     /// `uri` e.g. "ip:192.168.1.47" or "usb:".
     pub fn open(uri: &str) -> Result<Self, String> {
+        let mut radio = Self::open_with(uri, BUFFER_SAMPLES, KERNEL_BUFFERS)?;
+        radio.follow_rate = true;
+        Ok(radio)
+    }
+
+    /// `samples` per transfer at every sample rate, with up to `queue` transfers waiting in the device.
+    pub fn open_with(uri: &str, samples: usize, queue: u32) -> Result<Self, String> {
         let api = Api::load()?;
         unsafe {
             let context = (api.create_context)(cstr(uri).as_ptr());
             if context.is_null() {
-                return Err(format!("could not connect to {uri}"));
+                return Err(format!("{NO_ANSWER} {uri}"));
             }
             let find = |dev: &str| (api.find_device)(context, cstr(dev).as_ptr());
             let (phy, rx) = (find("ad9361-phy"), find("cf-ad9361-lpc"));
@@ -136,12 +294,15 @@ impl IioRadio {
             }
             (api.channel_enable)(i);
             (api.channel_enable)(q);
-            let buffer = (api.create_buffer)(rx, BUFFER_SAMPLES, false);
+            // A FIR filter left on by another program (SDR-Console) is made for that program's rate
+            // and tilts the band. Not every device has the attribute; without it nothing changes.
+            (api.device_attr_write)(phy, cstr("in_out_voltage_filter_fir_en").as_ptr(), cstr("0").as_ptr());
+            let buffer = create_rx_buffer(&api, rx, samples, queue);
             if buffer.is_null() {
                 (api.context_destroy)(context);
-                return Err(format!("{uri}: could not create the sample buffer"));
+                return Err(format!("{uri}: another program is using the receiver"));
             }
-            Ok(Self { api, context, rx_config, rx_lo, buffer, pending: Vec::new(), position: 0 })
+            Ok(Self { api, context, rx_config, rx_lo, rx, buffer, transfer: samples, follow_rate: false, pending: Vec::new(), position: 0 })
         }
     }
 
@@ -160,7 +321,21 @@ impl IioRadio {
     pub fn set_sample_rate(&mut self, rate: f64) -> Result<(), String> {
         self.write(self.rx_config, "sampling_frequency", &format!("{}", rate.round() as i64))?;
         let bandwidth = rate.clamp(200_000.0, 40_000_000.0);
-        self.write(self.rx_config, "rf_bandwidth", &format!("{}", bandwidth.round() as i64))
+        self.write(self.rx_config, "rf_bandwidth", &format!("{}", bandwidth.round() as i64))?;
+        let transfer = transfer_samples(rate);
+        if self.follow_rate && transfer != self.transfer {
+            self.pending.clear();
+            self.position = 0;
+            unsafe {
+                (self.api.buffer_destroy)(self.buffer);
+                self.buffer = create_rx_buffer(&self.api, self.rx, transfer, KERNEL_BUFFERS);
+            }
+            if self.buffer.is_null() {
+                return Err("the receiver does not start again at the new sample rate".into());
+            }
+            self.transfer = transfer;
+        }
+        Ok(())
     }
 
     /// `None` for automatic gain (slow AGC), otherwise a fixed gain in dB.
@@ -172,6 +347,22 @@ impl IioRadio {
             }
             None => self.write(self.rx_config, "gain_control_mode", "slow_attack"),
         }
+    }
+
+    /// Whether samples were lost since the last call, from the overflow flag of the FPGA's
+    /// receive core. False if the firmware does not allow reading it.
+    pub fn take_overflow(&mut self) -> bool {
+        const STATUS: u32 = 0x8000_0088;
+        const OVERFLOW: u32 = 4;
+        let mut value = 0;
+        unsafe {
+            if (self.api.reg_read)(self.rx, STATUS, &mut value) < 0 || value & OVERFLOW == 0 {
+                return false;
+            }
+            // Writing the flag back clears it.
+            (self.api.reg_write)(self.rx, STATUS, value);
+        }
+        true
     }
 
     /// Fills `out`; reads a new block from the device if needed.
@@ -204,7 +395,9 @@ impl IioRadio {
 impl Drop for IioRadio {
     fn drop(&mut self) {
         unsafe {
-            (self.api.buffer_destroy)(self.buffer);
+            if !self.buffer.is_null() {
+                (self.api.buffer_destroy)(self.buffer);
+            }
             (self.api.context_destroy)(self.context);
         }
     }
@@ -236,7 +429,7 @@ impl IioTx {
         unsafe {
             let context = (api.create_context)(cstr(uri).as_ptr());
             if context.is_null() {
-                return Err(format!("could not connect to {uri}"));
+                return Err(format!("{NO_ANSWER} {uri}"));
             }
             let find = |dev: &str| (api.find_device)(context, cstr(dev).as_ptr());
             let (phy, tx) = (find("ad9361-phy"), find("cf-ad9361-dds-core-lpc"));
@@ -379,6 +572,14 @@ impl Drop for IioTx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfers_grow_with_the_sample_rate() {
+        let expected = [(1.0, 65_536), (2.4, 65_536), (4.0, 65_536), (5.0, 131_072), (8.0, 131_072), (10.0, 262_144), (12.0, 262_144)];
+        for (ms, samples) in expected {
+            assert_eq!(transfer_samples(ms * 1e6), samples, "{ms} MS/s");
+        }
+    }
 
     /// Test with a real device: `QODA_IIO_URI=ip:192.168.2.1 cargo test --lib iio -- --ignored`
     #[test]

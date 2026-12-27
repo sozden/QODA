@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use num_complex::Complex;
 use soapysdr::Direction::Rx;
@@ -17,6 +18,8 @@ use soapysdr::Direction::Rx;
 use qoda::dsp::Spectrum;
 
 use qoda::iio::IioRadio;
+use qoda::rsp::{self, Rsp};
+use qoda::sigmf::LoopReader;
 
 /// Approximate number of spectrum frames produced per second.
 const FRAMES_PER_SECOND: f64 = 25.0;
@@ -29,8 +32,12 @@ pub enum DeviceKind {
     /// HackRF over SoapySDR: it has a strong DC spike at its centre and no
     /// automatic gain.
     HackRf,
+    /// SDRplay RSP over SoapySDR: its module has gain reductions instead of gains.
+    SdrPlay,
     /// AD9361-based receivers over libiio (ADALM-Pluto, LibreSDR).
     Iio,
+    /// A SigMF recording played in a loop at its own rate; frequency and rate are fixed.
+    File,
 }
 
 impl DeviceKind {
@@ -42,7 +49,9 @@ impl DeviceKind {
         match self {
             DeviceKind::Soapy => &[1.024, 1.4, 2.048, 2.4],
             DeviceKind::HackRf => &[4.0, 8.0, 10.0, 12.0, 16.0, 20.0],
+            DeviceKind::SdrPlay => rsp::SAMPLE_RATES,
             DeviceKind::Iio => &[2.4, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0],
+            DeviceKind::File => &[],
         }
     }
 
@@ -51,7 +60,9 @@ impl DeviceKind {
     pub fn default_rate(self) -> f64 {
         match self {
             DeviceKind::HackRf => 8.0,
-            DeviceKind::Soapy | DeviceKind::Iio => 2.4,
+            // The highest rate with 12 bits and the narrowest filter with room for the beacon.
+            DeviceKind::SdrPlay => 6.0,
+            DeviceKind::Soapy | DeviceKind::Iio | DeviceKind::File => 2.4,
         }
     }
 
@@ -60,7 +71,9 @@ impl DeviceKind {
         match self {
             DeviceKind::Soapy => (0.0, 50.0),
             DeviceKind::HackRf => (0.0, 102.0),
+            DeviceKind::SdrPlay => (0.0, rsp::MAX_GAIN),
             DeviceKind::Iio => (0.0, 71.0),
+            DeviceKind::File => (0.0, 0.0),
         }
     }
 
@@ -69,20 +82,22 @@ impl DeviceKind {
         match self {
             DeviceKind::Soapy => 30.0,
             DeviceKind::HackRf => 44.0,
+            DeviceKind::SdrPlay => 35.0,
             DeviceKind::Iio => 38.0,
+            DeviceKind::File => 0.0,
         }
     }
 
     pub fn supports_auto_gain(self) -> bool {
-        self != DeviceKind::HackRf
+        !matches!(self, DeviceKind::HackRf | DeviceKind::File)
     }
 
     /// How far beside a signal the receiver is tuned when centring on it (MHz).
     /// On receivers with a strong DC spike at the centre, it moves outside the signal band.
     pub fn center_offset_mhz(self, occupied_mhz: f64) -> f64 {
         match self {
-            DeviceKind::HackRf => occupied_mhz / 2.0 + 0.2,
-            DeviceKind::Soapy | DeviceKind::Iio => 0.0,
+            DeviceKind::HackRf | DeviceKind::SdrPlay => occupied_mhz / 2.0 + 0.2,
+            DeviceKind::Soapy | DeviceKind::Iio | DeviceKind::File => 0.0,
         }
     }
 }
@@ -101,6 +116,12 @@ impl DeviceInfo {
     pub fn network(address: &str) -> Self {
         let uri = if address.contains(':') { address.to_string() } else { format!("ip:{address}") };
         Self { label: format!("Pluto/LibreSDR ({uri})"), args: uri, kind: DeviceKind::Iio }
+    }
+
+    /// A SigMF recording to play as if it were being received.
+    pub fn recording(path: &std::path::Path) -> Self {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        Self { label: name, args: path.with_extension("sigmf-meta").display().to_string(), kind: DeviceKind::File }
     }
 }
 
@@ -151,7 +172,11 @@ pub fn list_devices() -> Vec<DeviceInfo> {
         .map(|a| {
             let args = a.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
             let label = a.get("label").unwrap_or(&args).to_string();
-            let kind = if a.get("driver") == Some("hackrf") { DeviceKind::HackRf } else { DeviceKind::Soapy };
+            let kind = match a.get("driver") {
+                Some("hackrf") => DeviceKind::HackRf,
+                Some("sdrplay") => DeviceKind::SdrPlay,
+                _ => DeviceKind::Soapy,
+            };
             DeviceInfo { label, args, kind }
         })
         .collect()
@@ -165,6 +190,9 @@ pub struct Settings {
     pub fft_size: usize,
 }
 
+/// A decoder the samples go to, and the count of blocks it could not take.
+pub type IqTap = (SyncSender<Arc<Vec<Complex<f32>>>>, Arc<AtomicU64>);
+
 pub enum Command {
     Tune(f64),
     Gain(Option<f64>),
@@ -173,15 +201,31 @@ pub enum Command {
     /// `.sigmf-data` and `.sigmf-meta` files are created.
     StartRecording { path: PathBuf, rf_hz: f64 },
     StopRecording,
-    /// Send a copy of every IQ block read to this channel (for the live decoder); None stops it.
-    /// Blocks dropped while the channel is full are counted.
-    IqTap(Option<(SyncSender<Vec<Complex<f32>>>, Arc<AtomicU64>)>),
+    /// Send every IQ block read to these decoders. Blocks dropped while a channel is full are counted.
+    IqTaps(Vec<IqTap>),
 }
 
 pub struct Frame {
     pub if_hz: f64,
     pub sample_rate: f64,
     pub db: Vec<f32>,
+    /// None until it has been measured.
+    pub link: Option<Link>,
+}
+
+/// How well the samples get from the device to the computer.
+#[derive(Clone, Copy, Debug)]
+pub struct Link {
+    /// Share of the asked samples that arrived.
+    pub delivered: f32,
+    /// The device reported lost samples.
+    pub overflow: bool,
+}
+
+impl Link {
+    pub fn is_good(&self) -> bool {
+        !self.overflow && self.delivered > 0.99
+    }
 }
 
 pub enum Event {
@@ -253,11 +297,12 @@ pub struct Handle {
 }
 
 /// Starts the thread. `notify` is called on every new event (e.g. to repaint the UI).
-pub fn spawn(device: DeviceInfo, settings: Settings, notify: impl Fn() + Send + 'static) -> Handle {
+pub fn spawn(device: DeviceInfo, settings: Settings, notify: impl Fn() + Send + Sync + 'static) -> Handle {
+    let notify: Arc<Notify> = Arc::new(notify);
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
     thread::spawn(move || {
-        if let Err(e) = run(&device, settings, &cmd_rx, &ev_tx, &notify) {
+        if let Err(e) = run(&device, settings, &cmd_rx, &ev_tx, Arc::clone(&notify)) {
             let _ = ev_tx.send(Event::Error(SdrError::Device(e)));
             notify();
         }
@@ -265,10 +310,111 @@ pub fn spawn(device: DeviceInfo, settings: Settings, notify: impl Fn() + Send + 
     Handle { commands: cmd_tx, events: ev_rx }
 }
 
-/// Receiver for using both back ends the same way.
+/// Called when there is a new event.
+type Notify = dyn Fn() + Send + Sync;
+
+/// Compares the samples received with the clock to notice a link that cannot keep up.
+struct RateMeter {
+    since: Instant,
+    /// Measuring starts after this; old blocks are still queued right after a rate change.
+    settle: bool,
+    samples: u64,
+    link: Option<Link>,
+}
+
+impl RateMeter {
+    const SETTLE: f64 = 1.0;
+    /// Long enough for the ~27 ms blocks to matter little.
+    const WINDOW: f64 = 4.0;
+
+    fn new() -> Self {
+        Self { since: Instant::now(), settle: true, samples: 0, link: None }
+    }
+
+    /// `overflow` asks the device whether it lost samples since the last time.
+    fn add(&mut self, samples: usize, sample_rate: f64, overflow: impl FnOnce() -> bool) {
+        let elapsed = self.since.elapsed().as_secs_f64();
+        self.samples += samples as u64;
+        if self.settle && elapsed >= Self::SETTLE {
+            // The rate change itself loses samples; forget those.
+            overflow();
+            (self.since, self.settle, self.samples) = (Instant::now(), false, 0);
+        } else if !self.settle && elapsed >= Self::WINDOW {
+            let delivered = (self.samples as f64 / elapsed / sample_rate) as f32;
+            self.link = Some(Link { delivered, overflow: overflow() });
+            (self.since, self.samples) = (Instant::now(), 0);
+        }
+    }
+}
+
+/// An SDRplay RSP. The module takes several calls for what is one setting elsewhere.
+struct RspRadio {
+    device: soapysdr::Device,
+    stream: soapysdr::RxStream<Complex<f32>>,
+    model: Rsp,
+    if_hz: f64,
+    gain: Option<f64>,
+    /// Reads without samples since the last one that had some.
+    silent_reads: u32,
+}
+
+impl RspRadio {
+    /// The module stops for a moment after a rate change; a receiver that was unplugged stays silent.
+    const MAX_SILENT_READS: u32 = 3;
+
+    fn open(args: &str) -> Result<Self, soapysdr::Error> {
+        let device = soapysdr::Device::new(args)?;
+        let model = Rsp::new(&device.hardware_key()?);
+        // Level the automatic gain aims at (dBFS). Older modules leave it at SDRplay's -60,
+        // which is only a few bits of the converter.
+        device.write_setting("agc_setpoint", "-30")?;
+        let stream = device.rx_stream::<Complex<f32>>(&[0])?;
+        Ok(Self { device, stream, model, if_hz: 0.0, gain: None, silent_reads: 0 })
+    }
+
+    fn set_frequency(&mut self, hz: f64) -> Result<(), soapysdr::Error> {
+        self.device.set_frequency(Rx, 0, hz, ())?;
+        let before = std::mem::replace(&mut self.if_hz, hz);
+        // The steps of the RF gain mean something else in another band.
+        if Rsp::band_changes(before, hz) { self.set_gain(self.gain) } else { Ok(()) }
+    }
+
+    fn set_sample_rate(&mut self, rate: f64) -> Result<(), soapysdr::Error> {
+        self.device.set_sample_rate(Rx, 0, rate)?;
+        self.device.set_bandwidth(Rx, 0, rsp::bandwidth(rate))
+    }
+
+    fn set_gain(&mut self, gain: Option<f64>) -> Result<(), soapysdr::Error> {
+        self.gain = gain;
+        let (rf, if_db) = self.model.reduction(gain, self.if_hz);
+        // IFGR is ignored while the automatic gain is on.
+        self.device.set_gain_mode(Rx, 0, if_db.is_none())?;
+        self.device.set_gain_element(Rx, 0, "RFGR", rf)?;
+        if_db.map_or(Ok(()), |db| self.device.set_gain_element(Rx, 0, "IFGR", db))
+    }
+
+    fn read(&mut self, out: &mut [Complex<f32>]) -> Result<usize, String> {
+        match self.stream.read(&mut [out], 1_000_000) {
+            Ok(n) => {
+                self.silent_reads = 0;
+                Ok(n)
+            }
+            Err(e) if e.code == soapysdr::ErrorCode::Overflow => Ok(0),
+            Err(e) if e.code == soapysdr::ErrorCode::Timeout => {
+                self.silent_reads += 1;
+                if self.silent_reads > Self::MAX_SILENT_READS { Err("no samples from the SDRplay receiver".into()) } else { Ok(0) }
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Receiver for using all back ends the same way.
 enum Radio {
     Soapy { device: soapysdr::Device, stream: soapysdr::RxStream<Complex<f32>>, hackrf: bool },
+    SdrPlay(RspRadio),
     Iio(IioRadio),
+    File { reader: LoopReader, started: Instant, samples: u64 },
 }
 
 impl Radio {
@@ -279,12 +425,17 @@ impl Radio {
                 let stream = device.rx_stream::<Complex<f32>>(&[0]).map_err(|e| e.to_string())?;
                 Radio::Soapy { device, stream, hackrf: info.kind == DeviceKind::HackRf }
             }
+            DeviceKind::SdrPlay => Radio::SdrPlay(RspRadio::open(&info.args).map_err(|e| e.to_string())?),
             DeviceKind::Iio => Radio::Iio(IioRadio::open(&info.args)?),
+            DeviceKind::File => {
+                let reader = LoopReader::open(std::path::Path::new(&info.args)).map_err(|e| e.to_string())?;
+                Radio::File { reader, started: Instant::now(), samples: 0 }
+            }
         };
         radio.set_sample_rate(s.sample_rate)?;
         radio.set_frequency(s.if_hz)?;
         radio.set_gain(s.gain)?;
-        if let Radio::Soapy { stream, .. } = &mut radio {
+        if let Radio::Soapy { stream, .. } | Radio::SdrPlay(RspRadio { stream, .. }) = &mut radio {
             stream.activate(None).map_err(|e| e.to_string())?;
         }
         Ok(radio)
@@ -293,7 +444,9 @@ impl Radio {
     fn set_frequency(&mut self, hz: f64) -> Result<(), String> {
         match self {
             Radio::Soapy { device, .. } => device.set_frequency(Rx, 0, hz, ()).map_err(|e| e.to_string()),
+            Radio::SdrPlay(r) => r.set_frequency(hz).map_err(|e| e.to_string()),
             Radio::Iio(r) => r.set_frequency(hz),
+            Radio::File { .. } => Ok(()),
         }
     }
 
@@ -301,7 +454,9 @@ impl Radio {
     fn set_sample_rate(&mut self, rate: f64) -> Result<(), String> {
         match self {
             Radio::Soapy { device, .. } => device.set_sample_rate(Rx, 0, rate).map_err(|e| e.to_string()),
+            Radio::SdrPlay(r) => r.set_sample_rate(rate).map_err(|e| e.to_string()),
             Radio::Iio(r) => r.set_sample_rate(rate),
+            Radio::File { .. } => Ok(()),
         }
     }
 
@@ -326,7 +481,16 @@ impl Radio {
                 };
                 result.map_err(|e| e.to_string())
             }
+            Radio::SdrPlay(r) => r.set_gain(gain).map_err(|e| e.to_string()),
             Radio::Iio(r) => r.set_gain(gain),
+            Radio::File { .. } => Ok(()),
+        }
+    }
+
+    fn take_overflow(&mut self) -> bool {
+        match self {
+            Radio::Iio(r) => r.take_overflow(),
+            _ => false,
         }
     }
 
@@ -338,7 +502,16 @@ impl Radio {
                 Err(e) if e.code == soapysdr::ErrorCode::Overflow => Ok(0),
                 Err(e) => Err(e.to_string()),
             },
+            Radio::SdrPlay(r) => r.read(out),
             Radio::Iio(r) => r.read(out),
+            Radio::File { reader, started, samples } => {
+                reader.read(out).map_err(|e| e.to_string())?;
+                *samples += out.len() as u64;
+                // Hand the samples over at the rate they were recorded.
+                let due = Duration::from_secs_f64(*samples as f64 / reader.sample_rate);
+                thread::sleep(due.saturating_sub(started.elapsed()));
+                Ok(out.len())
+            }
         }
     }
 }
@@ -356,12 +529,27 @@ fn run(
     mut s: Settings,
     commands: &Receiver<Command>,
     events: &Sender<Event>,
-    notify: &dyn Fn(),
+    notify: Arc<Notify>,
 ) -> Result<(), String> {
     let mut radio = Radio::open(device, &s)?;
-    let mut spectrum = Spectrum::new(s.fft_size);
+    // The spectrum is computed on its own thread: at 12 MS/s it takes long enough for a network
+    // receiver's queue to overflow if reading waits for it.
+    let (to_spectrum, blocks) = mpsc::sync_channel::<(Arc<Vec<Complex<f32>>>, Frame)>(2);
+    let fft_size = s.fft_size;
+    let frame_events = events.clone();
+    thread::spawn(move || {
+        let mut spectrum = Spectrum::new(fft_size);
+        for (samples, mut frame) in blocks {
+            frame.db = spectrum.compute(&samples);
+            if frame_events.send(Event::Frame(frame)).is_err() {
+                return;
+            }
+            notify();
+        }
+    });
+    let mut meter = RateMeter::new();
     let mut recording: Option<Recording> = None;
-    let mut tap: Option<(SyncSender<Vec<Complex<f32>>>, Arc<AtomicU64>)> = None;
+    let mut taps: Vec<IqTap> = Vec::new();
     let stop_recording = |rec: &mut Option<Recording>| {
         if let Some(mut r) = rec.take() {
             let _ = r.data.flush();
@@ -392,6 +580,7 @@ fn run(
                     if radio.set_sample_rate(rate).is_err() {
                         radio = reopen(radio, device, &s)?;
                     }
+                    meter = RateMeter::new();
                 }
                 Ok(Command::StartRecording { path, rf_hz }) => {
                     stop_recording(&mut recording);
@@ -403,7 +592,7 @@ fn run(
                     }
                 }
                 Ok(Command::StopRecording) => stop_recording(&mut recording),
-                Ok(Command::IqTap(t)) => tap = t,
+                Ok(Command::IqTaps(t)) => taps = t,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
@@ -415,17 +604,18 @@ fn run(
         while filled < samples.len() {
             filled += radio.read(&mut samples[filled..])?;
         }
+        meter.add(samples.len(), s.sample_rate, || radio.take_overflow());
 
-        if let Some((t, dropped)) = &tap {
-            // If the decoder cannot keep up the block is dropped; SDR reading never waits.
-            match t.try_send(samples.clone()) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(TrySendError::Disconnected(_)) => tap = None,
+        // If a decoder cannot keep up its block is dropped; SDR reading never waits.
+        let samples = Arc::new(samples);
+        taps.retain(|(t, dropped)| match t.try_send(Arc::clone(&samples)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                true
             }
-        }
+            Err(TrySendError::Disconnected(_)) => false,
+        });
         if let Some(r) = &mut recording {
             match r.write(&samples) {
                 Ok(()) => {
@@ -441,12 +631,13 @@ fn run(
         let frame = Frame {
             if_hz: s.if_hz,
             sample_rate: s.sample_rate,
-            db: spectrum.compute(&samples),
+            db: Vec::new(),
+            link: meter.link,
         };
-        if events.send(Event::Frame(frame)).is_err() {
+        // If the spectrum is still busy with earlier blocks this one is not drawn.
+        if let Err(TrySendError::Disconnected(_)) = to_spectrum.try_send((samples, frame)) {
             return Ok(());
         }
-        notify();
     }
 }
 

@@ -76,6 +76,18 @@ impl Pls {
         TABLE.get((self.modcod as usize).checked_sub(1)?).copied()
     }
 
+    /// Es/N0 (dB) an ideal receiver needs for quasi error free reception: EN 302 307-1 Table 13
+    /// (normal frames; short frames need a few tenths of a dB more).
+    pub fn required_snr_db(&self) -> Option<f32> {
+        const TABLE: [f32; 28] = [
+            -2.35, -1.24, -0.30, 1.00, 2.23, 3.10, 4.03, 4.68, 5.18, 6.20, 6.42, // QPSK
+            5.50, 6.62, 7.91, 9.35, 10.69, 10.98, // 8PSK
+            8.97, 10.21, 11.03, 11.61, 12.89, 13.13, // 16APSK
+            12.73, 13.64, 14.28, 15.69, 16.05, // 32APSK
+        ];
+        TABLE.get((self.modcod as usize).checked_sub(1)?).copied()
+    }
+
     /// Number of pilot blocks (36 symbols each) in the frame.
     pub fn pilot_blocks(&self) -> usize {
         let Some((m, _)) = self.modulation_and_rate() else { return 0 };

@@ -12,15 +12,19 @@ The name comes from **QO**-100 and **DA**TV.
 
 ## Features
 
-- Works with RTL-SDR, HackRF and other receivers through SoapySDR, and with ADALM-Pluto / LibreSDR directly through libiio (tested with RTL-SDR, HackRF One and LibreSDR over Ethernet)
+- Works with RTL-SDR, HackRF and other receivers through SoapySDR, and with ADALM-Pluto / LibreSDR directly through libiio (tested with RTL-SDR, HackRF One and LibreSDR over Ethernet); Plutos on USB and in the network are found by themselves
 - Enter the LNB local oscillator and the broadcast frequency; the intermediate frequency is computed and the receiver is tuned automatically
 - Live spectrum and waterfall, with a strip of the broadcasts found in the visible band; with a Pluto/LibreSDR on gigabit Ethernet the whole wideband transponder (10491–10499.5 MHz) fits on one screen at 12 MS/s
 - Easy tuning: scroll or click individual frequency digits, scroll to move the selection, drag the spectrum to move the receiver
 - Automatic detection of the symbol rate, bandwidth and roll-off of a broadcast from the spectrum
 - A DVB-S2 decoder written from scratch in Rust, based on ETSI EN 302 307-1: frame sync, carrier and timing recovery, MODCOD (modulation and FEC) read from the frame header, parallel LDPC and BCH decoding, MPEG-TS output
-- Video shown inside the program, with audio
+- Video shown inside the program, with audio, full screen, snapshots (PNG) and recording of the broadcast (`.ts`)
+- All broadcasts of the visible band side by side, with the sound of the one you choose
+- SNR with the margin above what the broadcast's MODCOD needs, its history, the constellation, and warnings that say what is wrong
+- H.264, H.265, MPEG-2 and AV1 video (AV1 also where the broadcast does not announce it, as FFmpeg and programs built on it send it)
+- A log of the stations received, saved as a CSV file
 - Service name, provider and stream types read from the DVB tables
-- Raw IQ recording in SigMF format, and a command-line tool to decode recordings
+- Raw IQ recording in SigMF format, playback of recordings in the window, and a command-line tool to decode them
 - English and Turkish user interface
 
 QPSK, 8PSK and 16APSK broadcasts are supported, with or without pilots, in normal or short frames. 8PSK and 16APSK are verified with synthetic DVB-S2 signals; no such broadcast was on air while testing. 32APSK and BCH error correction are not implemented yet.
@@ -32,7 +36,7 @@ QPSK, 8PSK and 16APSK broadcasts are supported, with or without pilots, in norma
    - `QODA-<version>-windows-x64.zip` is smaller and uses an FFmpeg installed on the system. Install it for video and audio with `winget install Gyan.FFmpeg`.
 2. Run `qoda.exe`.
 
-The package already contains SoapySDR with the RTL-SDR and HackRF drivers and libiio for Pluto/LibreSDR; nothing else needs to be installed. USB receivers need their usual Windows USB driver (for an RTL-SDR, WinUSB installed with Zadig). If a receiver is not found, `qoda.exe --diagnose > diag.txt` writes what the program sees.
+The package already contains SoapySDR with the RTL-SDR and HackRF drivers and libiio for Pluto/LibreSDR; nothing else needs to be installed. USB receivers need their usual Windows USB driver (for an RTL-SDR, WinUSB installed with Zadig); an SDRplay RSP needs [SDRplay's API](#sdrplay-rsp). If a receiver is not found, `qoda.exe --diagnose > diag.txt` writes what the program sees.
 
 The package is built with `tools/windows/package.ps1`.
 
@@ -70,6 +74,14 @@ cargo build --release
 
 For a Pluto or LibreSDR, install libiio from the [Analog Devices releases](https://github.com/analogdevicesinc/libiio/releases) (`iio.framework`).
 
+## SDRplay RSP
+
+Install the [SDRplay API](https://www.sdrplay.com/api/) (3.x) first; it holds the driver and is not part of QODA. The RSP then appears in the receiver list. On Linux and macOS the [SoapySDRPlay3](https://github.com/pothosware/SoapySDRPlay3) module is needed too. Close SDRuno and other programs using the receiver.
+
+- **Not tested with a real RSP yet**, only with a simulated RSP1. Reports are welcome; please attach the output of `qoda.exe --diagnose > diag.txt`.
+- 5 to 10 MS/s; 6 MS/s is the default and fits every broadcast. The widest filter is 8 MHz, so the whole transponder (8.5 MHz) at 10 MS/s is weaker at both edges, the lower one being that of the beacon.
+- Receivers sold as "RSP1 compatible" may be refused by SDRplay's API.
+
 ## Requirements
 
 - A dish pointed at QO-100, an LNB (horizontal polarisation, 18 V) and an SDR receiver. QO-100 DATV broadcasts are usually 1.5 MS/s or less, so even an RTL-SDR is enough.
@@ -88,22 +100,26 @@ The program is `target/release/qoda`, the command-line tool is `target/release/q
 
 ## Usage
 
-1. Select the device and press **Start receiver**. For a Pluto or LibreSDR on the network, type its IP address under the device list and press **Add**; it is remembered.
+1. Select the device and press **Start receiver**. **Find receivers** looks for Plutos and LibreSDRs on USB and in the local network; **Add by address** takes an IP address. The receiver is remembered.
 2. Enter the **LNB LO** (e.g. 9750 MHz) and the **Center RF** frequency; the IF is shown below them.
-3. Click a broadcast in the spectrum, or pick one from the **Signals** strip above it. Its symbol rate and roll-off are detected and the occupied band is highlighted. Double-click centers the receiver on it.
-4. Press **▶ Watch**. The broadcast is decoded live; the video appears above the spectrum and the **Watch** card shows the lock state, MODCOD, SNR, frame counters and the service name.
+3. Click a broadcast in the spectrum, or pick one from the strip above it. Its symbol rate and roll-off are detected and the occupied band is highlighted. Double-click centers the receiver on it.
+4. Press **▶ Watch**. The broadcast is decoded live; the video appears above the spectrum and the **Signal** tab shows the service name, lock state, MODCOD, SNR and its margin, constellation and frame counters. The **Stations** tab lists the stations received so far.
 
 Tuning:
 
 - In the frequency displays, scroll over a digit to change that digit; clicking its upper half increases it, the lower half decreases it.
 - In the spectrum, the mouse wheel moves the selection by 10 kHz (100 kHz with Shift); dragging moves the receiver.
+- **Whole wideband transponder** shows all of it at 12 MS/s with a Pluto or LibreSDR on gigabit Ethernet. If the status bar says *losing samples*, choose a lower rate or press **Narrow to this broadcast**; over USB 2.0 a Pluto keeps up with only about 4–5 MS/s.
+- **Show all**, above the spectrum on the right, decodes every broadcast in the spectrum at once (up to 9, fewer on a processor with fewer threads). Click a picture to hear it, double-click it to watch it alone. Each broadcast adds its own decoding and video load, and only broadcasts inside the received band can be shown: with an RTL-SDR that is 2.4 MHz of the transponder.
 - While watching, the decoder restarts with the new settings half a second after you stop changing them.
 
-The interface language can be changed from the selector at the top right. The language and the LNB LO are saved in `%APPDATA%\QODA\settings.txt` (on Linux `~/.config/qoda/settings.txt`).
+Keys: **F** or **F11** full screen, **Esc** leaves it, **M** mutes. On the command line, `qoda --start` starts the receiver used last and `qoda --watch 10491.5` also watches the broadcast at that frequency, and `qoda --all` shows all broadcasts at once.
+
+The interface language and the design (Graphite, Studio or Light) can be changed from the selectors at the top right. The language, the design, the receiver and the tuning are saved in `%APPDATA%\QODA\settings.txt` (on Linux `~/.config/qoda/settings.txt`).
 
 ### Recordings
 
-**Record IQ** saves the raw samples as SigMF (`.sigmf-data` and `.sigmf-meta`) in the `recordings` folder. A recording can be decoded offline:
+**Record IQ** saves the raw samples as SigMF (`.sigmf-data` and `.sigmf-meta`) in the `recordings` folder. **Play an IQ recording** plays one as if it were being received; so does dropping the file on the window. The buttons under the video save a snapshot or the broadcast itself (`.ts`, playable with VLC) in the same folder. An IQ recording can also be decoded offline:
 
 ```bash
 qoda-analyze recordings/<name>
@@ -113,7 +129,7 @@ qoda-analyze recordings/<name>
 
 ### External monitor
 
-**Monitor output (UDP)** in the **Watch** card sends the decoded transport stream to `127.0.0.1:1234` (VLC can play it at `udp://@:1234`) and the telemetry, constellation and spectrum to port 5555, and accepts `watch <MHz>` commands from this computer on port 5556. [DATV-Monitor](https://github.com/sozden/DATV-Monitor) uses it to show the picture, the spectrum and the signal quality on an M5Stack Core2, which can also switch QODA to another broadcast with a tap. The address and ports are in the settings file (`monitor_host`, `monitor_ts_port`, `monitor_telemetry_port`). `qoda-analyze <recording> --monitor` plays a recording in a loop to the same output.
+**Monitor output (UDP)** in the **Monitor output** card sends the decoded transport stream to `127.0.0.1:1234` (VLC can play it at `udp://@:1234`) and the telemetry, constellation and spectrum to port 5555, and accepts `watch <MHz>` commands from this computer on port 5556. [DATV-Monitor](https://github.com/sozden/DATV-Monitor) uses it to show the picture, the spectrum and the signal quality on an M5Stack Core2, which can also switch QODA to another broadcast with a tap. The address and ports are in the settings file (`monitor_host`, `monitor_ts_port`, `monitor_telemetry_port`). `qoda-analyze <recording> --monitor` plays a recording in a loop to the same output.
 
 ## Transmitting (experimental)
 
@@ -179,6 +195,8 @@ The LDPC tables and BCH polynomials were generated from the text of the standard
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
+The typefaces in `assets/fonts` (IBM Plex Sans, Barlow, Source Sans 3) are under the SIL Open Font License 1.1; their license texts are beside them. In the Barlow files the digits of equal width were made the default.
+
 ## Credits
 
 QODA is developed by the **yAtölye** (yeniden atölye) working group.
@@ -195,15 +213,19 @@ Adı **QO**-100 ve **DA**TV'den gelir.
 
 ### Özellikler
 
-- RTL-SDR, HackRF ve diğer alıcılarla SoapySDR üzerinden, ADALM-Pluto / LibreSDR ile doğrudan libiio üzerinden çalışır (RTL-SDR, HackRF One ve Ethernet üzerinden LibreSDR ile denendi)
+- RTL-SDR, HackRF ve diğer alıcılarla SoapySDR üzerinden, ADALM-Pluto / LibreSDR ile doğrudan libiio üzerinden çalışır (RTL-SDR, HackRF One ve Ethernet üzerinden LibreSDR ile denendi); USB'deki ve ağdaki Pluto'lar kendiliğinden bulunur
 - LNB lokal osilatörü ve yayın frekansı girilir; ara frekans hesaplanır ve alıcı otomatik ayarlanır
 - Canlı spektrum ve şelale, görünen banttaki yayınların listelendiği bir şerit; gigabit Ethernet'teki Pluto/LibreSDR ile 12 MS/s'de geniş bant transponderinin (10491–10499.5 MHz) tamamı tek ekranda
 - Kolay ayar: frekans rakamlarını tek tek tekerlekle ya da tıklayarak değiştirme, tekerlekle seçimi kaydırma, spektrumu sürükleyerek alıcıyı kaydırma
 - Yayının sembol hızı, bant genişliği ve roll-off'unun spektrumdan otomatik tespiti
 - ETSI EN 302 307-1 temel alınarak Rust ile sıfırdan yazılmış DVB-S2 çözücü: çerçeve senkronu, taşıyıcı ve zamanlama kurtarma, çerçeve başlığından MODCOD (modülasyon ve FEC), paralel LDPC ve BCH çözümü, MPEG-TS çıkışı
-- Program içinde video ve ses
+- Program içinde video ve ses, tam ekran, anlık görüntü (PNG) ve yayını kaydetme (`.ts`)
+- Görünen banttaki bütün yayınlar yan yana, seçtiğinizin sesiyle
+- SNR, yayının MODCOD'unun gerektirdiğine göre payı ve geçmişi, takımyıldız ve neyin yanlış gittiğini söyleyen uyarılar
+- H.264, H.265, MPEG-2 ve AV1 video (AV1, FFmpeg ve ona dayanan programların gönderdiği gibi yayında belirtilmemiş olsa da tanınır)
+- Alınan istasyonların CSV dosyasında saklanan günlüğü
 - DVB tablolarından servis adı, sağlayıcı ve akış türleri
-- SigMF biçiminde ham IQ kaydı ve kayıtları çözen komut satırı aracı
+- SigMF biçiminde ham IQ kaydı, kayıtları pencerede oynatma ve çözen komut satırı aracı
 - İngilizce ve Türkçe arayüz
 
 QPSK, 8PSK ve 16APSK yayınlar destekleniyor (pilotlu/pilotsuz, normal/kısa çerçeve). 8PSK ve 16APSK sentetik DVB-S2 sinyalleriyle doğrulandı; testler sırasında yayında böyle bir istasyon yoktu. 32APSK ve BCH hata düzeltme henüz yok.
@@ -215,7 +237,7 @@ QPSK, 8PSK ve 16APSK yayınlar destekleniyor (pilotlu/pilotsuz, normal/kısa çe
    - `QODA-<sürüm>-windows-x64.zip` daha küçüktür ve sistemde kurulu FFmpeg'i kullanır. Video ve ses için kurun: `winget install Gyan.FFmpeg`.
 2. `qoda.exe`'yi çalıştırın.
 
-Paket, RTL-SDR ve HackRF sürücüleriyle SoapySDR'ı ve Pluto/LibreSDR için libiio'yu zaten içerir; başka bir şey kurmak gerekmez. USB alıcılar için Windows'un olağan USB sürücüsü gerekir (RTL-SDR için Zadig ile kurulan WinUSB). Bir alıcı bulunamazsa `qoda.exe --diagnose > tani.txt` programın gördüklerini yazar.
+Paket, RTL-SDR ve HackRF sürücüleriyle SoapySDR'ı ve Pluto/LibreSDR için libiio'yu zaten içerir; başka bir şey kurmak gerekmez. USB alıcılar için Windows'un olağan USB sürücüsü gerekir (RTL-SDR için Zadig ile kurulan WinUSB); SDRplay RSP için [SDRplay'in API'si](#sdrplay-rsp-1) gerekir. Bir alıcı bulunamazsa `qoda.exe --diagnose > tani.txt` programın gördüklerini yazar.
 
 Paket `tools/windows/package.ps1` ile oluşturulur.
 
@@ -253,6 +275,14 @@ cargo build --release
 
 Pluto veya LibreSDR için libiio'yu [Analog Devices sürümlerinden](https://github.com/analogdevicesinc/libiio/releases) (`iio.framework`) kurun.
 
+### SDRplay RSP
+
+Önce [SDRplay API](https://www.sdrplay.com/api/)'yi (3.x) kurun; sürücü onun içindedir ve QODA ile gelmez. RSP bundan sonra alıcı listesinde görünür. Linux ve macOS'ta [SoapySDRPlay3](https://github.com/pothosware/SoapySDRPlay3) modülü de gerekir. SDRuno'yu ve alıcıyı kullanan diğer programları kapatın.
+
+- **Gerçek bir RSP ile henüz denenmedi**, yalnız benzetilmiş bir RSP1 ile denendi. Sonuçlarınızı bekleriz; `qoda.exe --diagnose > tani.txt` çıktısını da ekleyin.
+- 5–10 MS/s; varsayılan 6 MS/s her yayına yeter. En geniş süzgeç 8 MHz olduğundan 10 MS/s'de bütün transponderin (8,5 MHz) iki kenarı zayıflar; alt kenarda beacon vardır.
+- "RSP1 uyumlu" diye satılan alıcıları SDRplay'in API'si kabul etmeyebilir.
+
 ### Gereksinimler
 
 - QO-100'e bakan bir çanak, LNB (yatay polarizasyon, 18 V) ve bir SDR alıcı. QO-100 DATV yayınları genelde 1.5 MS/s ve altında olduğu için RTL-SDR bile yeterli.
@@ -271,22 +301,26 @@ Program `target/release/qoda`, komut satırı aracı `target/release/qoda-analyz
 
 ### Kullanım
 
-1. Cihazı seçip **Alıcıyı başlat**'a basın. Ağdaki bir Pluto veya LibreSDR için cihaz listesinin altına IP adresini yazıp **Ekle**'ye basın; adres hatırlanır.
+1. Cihazı seçip **Alıcıyı başlat**'a basın. **Alıcı bul**, USB'deki ve yerel ağdaki Pluto ve LibreSDR'ları arar; **Adresle ekle** IP adresi alır. Alıcı hatırlanır.
 2. **LNB LO** (ör. 9750 MHz) ve **Merkez RF** frekansını girin; ara frekans altlarında görünür.
-3. Spektrumda bir yayına tıklayın ya da üstteki **Yayınlar** şeridinden birini seçin. Sembol hızı ve roll-off tespit edilir, kapladığı bant vurgulanır. Çift tıklama alıcıyı o yayına ortalar.
-4. **▶ İzle**'ye basın. Yayın canlı olarak çözülür; video spektrumun üstünde görünür, **İzleme** kartında kilit durumu, MODCOD, SNR, çerçeve sayaçları ve servis adı gösterilir.
+3. Spektrumda bir yayına tıklayın ya da üstteki şeritten birini seçin. Sembol hızı ve roll-off tespit edilir, kapladığı bant vurgulanır. Çift tıklama alıcıyı o yayına ortalar.
+4. **▶ İzle**'ye basın. Yayın canlı olarak çözülür; video spektrumun üstünde görünür, **Sinyal** sekmesinde servis adı, kilit durumu, MODCOD, SNR ve payı, takımyıldız ve çerçeve sayaçları gösterilir. **İstasyonlar** sekmesi şimdiye kadar alınan istasyonları listeler.
 
 Ayar:
 
 - Frekans göstergelerinde bir rakamın üzerinde tekerlek o rakamı değiştirir; rakamın üst yarısına tıklamak artırır, alt yarısı azaltır.
 - Spektrumda tekerlek seçimi 10 kHz (Shift ile 100 kHz) kaydırır; sürüklemek alıcıyı kaydırır.
+- **Tüm geniş bant transponderi**, gigabit Ethernet'teki Pluto veya LibreSDR ile 12 MS/s'de transponderin tamamını gösterir. Durum çubuğunda *örnek kaybı var* yazıyorsa daha düşük bir hız seçin ya da **Bu yayına daralt**'a basın; USB 2.0 üzerinden Pluto ancak 4–5 MS/s'ye yetişir.
+- Spektrumun sağ üstündeki **Tümünü göster**, spektrumdaki bütün yayınları aynı anda çözer (en çok 9, iş parçacığı az olan işlemcide daha az). Bir görüntüye tıklayınca sesi gelir, çift tıklayınca tek başına izlenir. Her yayın kendi çözme ve video yükünü ekler. Yalnızca alınan bandın içindeki yayınlar gösterilebilir: RTL-SDR'de bu, transponderin 2,4 MHz'idir.
 - İzlerken çözücü, ayarları değiştirmeyi bıraktıktan yarım saniye sonra yeni ayarla yeniden başlar.
 
-Arayüz dili sağ üstteki seçiciden değiştirilir. Dil ve LNB LO `%APPDATA%\QODA\settings.txt` (Linux'ta `~/.config/qoda/settings.txt`) dosyasında saklanır.
+Tuşlar: **F** ya da **F11** tam ekran, **Esc** tam ekrandan çıkış, **M** sesi kapatma. Komut satırında `qoda --start` son kullanılan alıcıyı başlatır, `qoda --watch 10491.5` ayrıca o frekanstaki yayını izler, `qoda --all` bütün yayınları birlikte gösterir.
+
+Arayüz dili ve tasarımı (Grafit, Stüdyo ya da Aydınlık) sağ üstteki seçicilerden değiştirilir. Dil, tasarım, alıcı ve ayarlar `%APPDATA%\QODA\settings.txt` (Linux'ta `~/.config/qoda/settings.txt`) dosyasında saklanır.
 
 #### Kayıtlar
 
-**IQ kaydet** ham örnekleri `recordings` klasörüne SigMF (`.sigmf-data` ve `.sigmf-meta`) olarak kaydeder. Kayıt çevrimdışı çözülebilir:
+**IQ kaydet** ham örnekleri `recordings` klasörüne SigMF (`.sigmf-data` ve `.sigmf-meta`) olarak kaydeder. **IQ kaydı oynat** bir kaydı canlı yayın gibi oynatır; dosyayı pencereye bırakmak da aynı işi görür. Videonun altındaki düğmeler anlık görüntüyü ya da yayının kendisini (`.ts`, VLC ile oynar) aynı klasöre kaydeder. IQ kaydı çevrimdışı da çözülebilir:
 
 ```bash
 qoda-analyze recordings/<ad>
@@ -296,7 +330,7 @@ qoda-analyze recordings/<ad>
 
 #### Harici monitör
 
-**İzleme** kartındaki **Monitör çıkışı (UDP)**, çözülen taşıma akışını `127.0.0.1:1234` adresine (VLC ile `udp://@:1234`), telemetriyi, konstelasyonu ve spektrumu 5555 portuna gönderir; 5556 portunda da yalnızca bu bilgisayardan gelen `watch <MHz>` komutlarını kabul eder. [DATV-Monitor](https://github.com/sozden/DATV-Monitor) bunu kullanarak görüntüyü, spektrumu ve sinyal kalitesini bir M5Stack Core2'de gösterir; Core2'de spektruma dokunarak QODA'yı başka bir yayına geçirmek de mümkündür. Adres ve portlar ayar dosyasındadır (`monitor_host`, `monitor_ts_port`, `monitor_telemetry_port`). `qoda-analyze <kayıt> --monitor` bir kaydı döngüde aynı çıkışa oynatır.
+**Monitör çıkışı** kartındaki **Monitör çıkışı (UDP)**, çözülen taşıma akışını `127.0.0.1:1234` adresine (VLC ile `udp://@:1234`), telemetriyi, konstelasyonu ve spektrumu 5555 portuna gönderir; 5556 portunda da yalnızca bu bilgisayardan gelen `watch <MHz>` komutlarını kabul eder. [DATV-Monitor](https://github.com/sozden/DATV-Monitor) bunu kullanarak görüntüyü, spektrumu ve sinyal kalitesini bir M5Stack Core2'de gösterir; Core2'de spektruma dokunarak QODA'yı başka bir yayına geçirmek de mümkündür. Adres ve portlar ayar dosyasındadır (`monitor_host`, `monitor_ts_port`, `monitor_telemetry_port`). `qoda-analyze <kayıt> --monitor` bir kaydı döngüde aynı çıkışa oynatır.
 
 ### Yayın yapma (deneysel)
 
@@ -361,6 +395,8 @@ LDPC tabloları ve BCH polinomları standardın metninden `tools/gen_ldpc_tables
 ### Lisans
 
 GPL-3.0-or-later. Ayrıntılar için [LICENSE](LICENSE).
+
+`assets/fonts` içindeki yazı tipleri (IBM Plex Sans, Barlow, Source Sans 3) SIL Open Font License 1.1 lisanslıdır; lisans metinleri yanlarındadır. Barlow dosyalarında eşit genişlikli rakamlar varsayılan yapılmıştır.
 
 ### Katkıda bulunanlar
 

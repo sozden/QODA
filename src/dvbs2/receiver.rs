@@ -35,6 +35,8 @@ const CARRIER_BANDWIDTH: f32 = 0.002;
 const LDPC_MAX_ITERATIONS: usize = 50;
 /// Maximum number of threads for LDPC decoding.
 const MAX_LDPC_WORKERS: usize = 8;
+/// If this many frames wait for LDPC the receiver waits for them instead of queueing more.
+const MAX_LDPC_BACKLOG: u64 = 64;
 /// Number of symbols collected to search for headers while unlocked (more than one normal frame).
 const SEARCH_WINDOW: usize = 40_000;
 /// Symbol margin searched around the expected header while locked.
@@ -58,6 +60,15 @@ const PILOT_FREQ_GAIN: f32 = 0.2;
 /// Largest per-frame pilot frequency error taken into account (radians/symbol), about twice the
 /// measurement's spread at 1 dB SNR.
 const MAX_PILOT_FREQ_ERROR: f32 = 0.006;
+
+/// After this long without a lock (seconds) the next broadcast may be another station's.
+const NEW_BROADCAST_AFTER: f64 = 1.0;
+/// While there is no lock the symbol timing starts again from the nominal rate every so many symbols:
+/// on noise it drifts away by a few percent within seconds and does not come back by itself.
+const TIMING_RETRY: usize = 160_000;
+/// A header this far off the known frequency (radians/symbol) belongs to another transmitter; its
+/// own estimate is several times closer than that even at 1 dB SNR.
+const OTHER_CARRIER: f32 = 0.02;
 
 pub struct ReceiverConfig {
     pub sample_rate: f64,
@@ -91,6 +102,8 @@ pub struct ReceiverStats {
     pub ldpc_iterations: usize,
     /// TS continuity counter discontinuities (packets missing from the broadcast).
     pub ts_cc_errors: u64,
+    /// Locks after a longer time without one; what follows may be another station.
+    pub broadcasts: u32,
     /// Service name, provider and streams read from the DVB tables.
     pub service: ServiceInfo,
     /// Phase-corrected data symbols of the last frame on the unit constellation, for display.
@@ -118,13 +131,10 @@ struct Outcome {
 }
 
 /// Threads decoding frames in parallel; results come back with a sequence number.
-fn spawn_ldpc_workers() -> (Sender<Job>, ChannelReceiver<Outcome>) {
+fn spawn_ldpc_workers(workers: usize) -> (Sender<Job>, ChannelReceiver<Outcome>) {
     let (job_tx, job_rx) = mpsc::channel::<Job>();
     let (out_tx, out_rx) = mpsc::channel();
     let job_rx = Arc::new(Mutex::new(job_rx));
-    let workers = thread::available_parallelism()
-        .map_or(2, |n| n.get().saturating_sub(2))
-        .clamp(1, MAX_LDPC_WORKERS);
     for _ in 0..workers {
         let job_rx = Arc::clone(&job_rx);
         let out_tx = out_tx.clone();
@@ -163,6 +173,8 @@ pub struct Receiver {
     expected: Option<usize>,
     last_frame_len: usize,
     misses: u32,
+    /// Symbols received since the lock was lost.
+    unlocked: usize,
     /// Common frequency offset (radians/symbol). Set from the header at first lock, then
     /// updated from the PLL frequency at the end of every frame.
     freq: Option<f32>,
@@ -184,12 +196,18 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn new(cfg: ReceiverConfig) -> Self {
+        let threads = thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2));
+        Self::with_ldpc_workers(cfg, threads.clamp(1, MAX_LDPC_WORKERS))
+    }
+
+    /// A receiver decoding LDPC on `workers` threads, for several receivers side by side.
+    pub fn with_ldpc_workers(cfg: ReceiverConfig, workers: usize) -> Self {
         let decimation = ((cfg.sample_rate / (MIN_SAMPLES_PER_SYMBOL * cfg.symbol_rate)) as usize).max(1);
         let sps = cfg.sample_rate / decimation as f64 / cfg.symbol_rate;
         let decimator = (decimation > 1)
             .then(|| filters::StreamingFir::new(filters::decimation_taps(decimation), decimation));
         let rrc = filters::StreamingFir::new(filters::rrc_taps(sps, cfg.rolloff, 8), 1);
-        let (jobs, outcomes) = spawn_ldpc_workers();
+        let (jobs, outcomes) = spawn_ldpc_workers(workers.max(1));
         Self {
             dc: Complex::default(),
             osc: Complex::new(1.0, 0.0),
@@ -203,6 +221,7 @@ impl Receiver {
             expected: None,
             last_frame_len: 0,
             misses: 0,
+            unlocked: 0,
             freq: None,
             recent: 0,
             fec: None,
@@ -226,8 +245,15 @@ impl Receiver {
         let mut symbols = Vec::with_capacity(filtered.len());
         self.timing.process(&filtered, &mut symbols);
         self.symbols.extend_from_slice(&symbols);
+        if self.expected.is_none() {
+            let before = self.unlocked / TIMING_RETRY;
+            self.unlocked += symbols.len();
+            if self.unlocked / TIMING_RETRY != before {
+                self.timing.restart();
+            }
+        }
         self.frame_sync();
-        self.collect(ts, false);
+        self.collect(ts, self.submitted - self.emitted > MAX_LDPC_BACKLOG);
     }
 
     /// Waits for and processes all pending LDPC results (at the end of a recording).
@@ -311,6 +337,7 @@ impl Receiver {
                         if self.symbols.len() < h.position + len {
                             return;
                         }
+                        self.start_lock(&h);
                         self.decode_frame(&h);
                         self.misses = 0;
                         self.last_frame_len = len;
@@ -381,6 +408,21 @@ impl Receiver {
             self.stats.locked = true;
             self.stats.pls = Some(hit.pls);
             self.advance(hit.position + len);
+        }
+    }
+
+    /// Forgets what was known about the last broadcast if this one may come from another station.
+    fn start_lock(&mut self, h: &HeaderHit) {
+        let long = self.unlocked as f64 > NEW_BROADCAST_AFTER * self.cfg.symbol_rate;
+        self.unlocked = 0;
+        if long || self.freq.is_some_and(|f| (f - h.freq_rad_per_symbol).abs() > OTHER_CARRIER) {
+            self.freq = None;
+        }
+        if long && self.stats.frames_ok > 0 {
+            self.stats.broadcasts += 1;
+            self.ts_info = TsInfo::default();
+            self.stats.service = ServiceInfo::default();
+            self.last_cc.clear();
         }
     }
 
@@ -603,6 +645,28 @@ mod tests {
         // 8PSK 3/5: the bit interleaver columns are read in reverse order.
         let s = decode(&synthetic_frames(12 << 2, 4), 1.0);
         assert!(s.frames_ok >= 2 && s.frames_failed == 0, "{} ✓ {} ✗", s.frames_ok, s.frames_failed);
+    }
+
+    /// One station ends and another one starts on nearly the same frequency (seen on air: 16 kHz
+    /// apart at 333 kS/s, which is 0.3 radians/symbol).
+    #[test]
+    fn locks_on_the_next_station() {
+        // The longer breaks let the timing loop drift on noise.
+        let cases = [(0.3f32, 150_000), (-0.3, 150_000), (0.03, 150_000), (0.008, 150_000), (0.0, 700_000), (0.3, 1_500_000)];
+        for (shift, gap) in cases {
+            let code = 7 << 2;
+            let mut symbols = synthetic_frames(code, 5);
+            symbols.extend(std::iter::repeat_n(Complex::default(), gap));
+            let start = symbols.len();
+            symbols.extend(synthetic_frames(code, 14));
+            for (n, z) in symbols[start..].iter_mut().enumerate() {
+                *z *= Complex::from_polar(1.0, (shift as f64 * n as f64 % TAU) as f32);
+            }
+            let (end, first) = decode_esn0(&symbols, 11.0, 5, start - 10_000);
+            assert!(first.frames_ok >= 4 && !first.locked, "{shift}: {} at first", first.frames_ok);
+            let second = end.frames_ok - first.frames_ok;
+            assert!(second >= 6, "{shift} after {gap}: {second} of the next station, {} failed", end.frames_failed);
+        }
     }
 
     /// Writes the synthetic signal as SigMF (for inspection with qoda-analyze):

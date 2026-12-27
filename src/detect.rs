@@ -24,6 +24,9 @@ const MAX_SYMBOL_RATE: f64 = 5e6;
 const MIN_SYMBOL_RATE: f64 = 25e3;
 /// While searching for the floor, a valley is reached if the spectrum does not fall over this width (Hz).
 const VALLEY_PATIENCE_HZ: f64 = 30e3;
+/// The same on the signal's shoulder, as a share of its width: the receiver's filter can tilt a
+/// wide signal at the edge of the band, and its shoulder then falls slowly.
+const SHOULDER_PATIENCE_SHARE: f64 = 0.1;
 /// A plateau centred in the spectrum and wider than this share of the sample rate is the
 /// receiver's passband over the transponder noise, not a signal.
 const PASSBAND_SHARE: f64 = 0.72;
@@ -142,8 +145,9 @@ fn detect_smoothed(s: &[f32], bin_hz: f64, guess: usize) -> Option<(Detection, (
     }
 
     let patience = valley_patience(bin_hz);
-    let (floor_left, end_left, valley_left) = valley(s, (left as usize).min(n - 1), -1, patience);
-    let (floor_right, end_right, valley_right) = valley(s, (right as usize).min(n - 1), 1, patience);
+    let shoulder = patience.max(((right - left) * SHOULDER_PATIENCE_SHARE) as usize);
+    let (floor_left, end_left, valley_left) = valley(s, (left as usize).min(n - 1), -1, shoulder, patience);
+    let (floor_right, end_right, valley_right) = valley(s, (right as usize).min(n - 1), 1, shoulder, patience);
     let floor = floor_left.max(floor_right);
     let snr = plateau - floor;
     if snr < MIN_SNR_DB {
@@ -190,8 +194,8 @@ fn detect_smoothed(s: &[f32], bin_hz: f64, guess: usize) -> Option<(Detection, (
 }
 
 /// Walks from `start` in direction `dir` while the spectrum falls; stops when no new
-/// minimum is found for `patience` bins. (minimum level, reached the end of the array, position of the minimum)
-fn valley(s: &[f32], start: usize, dir: isize, patience: usize) -> (f32, bool, usize) {
+/// minimum is found for `patience` bins, or `shoulder` bins in the first 3 dB. (minimum level, reached the end of the array, position of the minimum)
+fn valley(s: &[f32], start: usize, dir: isize, shoulder: usize, patience: usize) -> (f32, bool, usize) {
     let mut i = start as isize;
     let (mut low, mut at) = (s[start], start);
     let mut since = 0;
@@ -206,7 +210,7 @@ fn valley(s: &[f32], start: usize, dir: isize, patience: usize) -> (f32, bool, u
             since = 0;
         } else {
             since += 1;
-            if since >= patience {
+            if since >= if low > s[start] - 3.0 { shoulder } else { patience } {
                 return (low, false, at);
             }
         }
@@ -362,5 +366,35 @@ mod tests {
         assert_eq!(found[0].common_symbol_rate, Some(1.5e6), "{found:?}");
         assert!((found[1].center_offset_hz - 1.0e6).abs() < 30e3, "{found:?}");
         assert_eq!(found[1].common_symbol_rate, Some(500e3), "{found:?}");
+    }
+
+    /// The QO-100 beacon at the lower edge of a 10 MS/s band: the receiver's filter tilts its left
+    /// shoulder so gently that the search for the floor must not stop there.
+    #[test]
+    fn measures_level_of_a_beacon_tilted_by_the_receivers_filter() {
+        // Offset from the band's centre (MHz) and the filter's gain (dB), as seen with a LibreSDR.
+        const FILTER: [(f64, f64); 11] = [
+            (-5.0, -9.2), (-4.81, -8.3), (-4.64, -6.1), (-4.47, -5.0), (-4.3, -3.3), (-4.13, -2.0),
+            (-3.96, -1.3), (-3.79, -0.9), (-3.62, -0.5), (-3.45, -0.2), (-3.28, 0.0),
+        ];
+        let (n, fs) = (4096, 10e6);
+        let beacon = rc_spectrum(n, fs, -3.75e6, 1.5e6, 0.2, 9.5);
+        let mut seed = 1u32;
+        for round in 0..1000 {
+            let db: Vec<f32> = (0..n)
+                .map(|i| {
+                    let f = ((i as f64 + 0.5) / n as f64 - 0.5) * 10.0;
+                    let gain = FILTER.windows(2).find(|w| f < w[1].0).map_or(0.0, |w| {
+                        w[0].1 + (w[1].1 - w[0].1) * (f - w[0].0) / (w[1].0 - w[0].0)
+                    });
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let ripple = ((seed >> 16) as f64 / 32_768.0 - 1.0) * 0.5;
+                    beacon[i] + (gain + ripple) as f32
+                })
+                .collect();
+            let found = scan(&db, fs);
+            assert_eq!(found.len(), 1, "round {round}: {found:?}");
+            assert!((9.0..10.5).contains(&found[0].snr_db) && !found[0].truncated, "round {round}: {found:?}");
+        }
     }
 }

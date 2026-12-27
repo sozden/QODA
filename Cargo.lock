@@ -2533,6 +2533,7 @@ dependencies = [
  "eframe",
  "libloading 0.9.0",
  "num-complex",
+ "png",
  "rustfft",
  "soapysdr",
  "soapysdr-sys",

@@ -3,8 +3,8 @@
     Builds the Windows release zip of QODA.
 
 .DESCRIPTION
-    Compiles QODA, collects SoapySDR with the RTL-SDR and HackRF modules,
-    libiio and the Visual C++ runtime from a PothosSDR installation, the
+    Compiles QODA, collects SoapySDR with the RTL-SDR, HackRF and
+    SDRplay modules, libiio and the Visual C++ runtime from a PothosSDR installation, the
     RTL-SDR Blog driver, third-party license texts and optionally FFmpeg,
     and writes dist\QODA-<version>-windows-x64.zip.
 
@@ -81,18 +81,22 @@ foreach ($f in 'SoapySDR.dll', 'hackrf.dll', 'libusb-1.0.dll', 'libiio.dll', 'MS
 }
 foreach ($f in 'rtlsdr.dll', 'pthreadVC2.dll', 'msvcr100.dll') { Copy-Required (Join-Path $RtlSdrBlogDir $f) $stage }
 $pothosModules = Join-Path $PothosDir 'lib\SoapySDR\modules0.8'
-foreach ($f in 'rtlsdrSupport.dll', 'HackRFSupport.dll') { Copy-Required (Join-Path $pothosModules $f) $modules }
+# sdrPlaySupport.dll loads only where SDRplay's API is installed; that is not free software and is not packaged.
+foreach ($f in 'rtlsdrSupport.dll', 'HackRFSupport.dll', 'sdrPlaySupport.dll') { Copy-Required (Join-Path $pothosModules $f) $modules }
 
 # 4. Documents and licenses.
 foreach ($f in 'LICENSE', 'README.md') { Copy-Required $f $stage }
 Copy-Required 'tools\windows\THIRD_PARTY_NOTICES.md' $stage
 $licenses = Join-Path $stage 'licenses'
 $pothosLicenses = Join-Path $PothosDir 'licenses'
-foreach ($dir in 'SoapySDR', 'SoapyRTLSDR', 'SoapyHackRF', 'rtl-sdr', 'hackRF', 'libusb', 'libiio', 'Pthreads') {
+foreach ($dir in 'SoapySDR', 'SoapyRTLSDR', 'SoapyHackRF', 'SoapySDRPlay3', 'rtl-sdr', 'hackRF', 'libusb', 'libiio', 'Pthreads') {
     $src = Join-Path $pothosLicenses $dir
     if (-not (Test-Path $src)) { throw "missing license folder: $src" }
     Copy-Item $src (Join-Path $licenses $dir) -Recurse
 }
+$fontLicenses = Join-Path $licenses 'fonts'
+New-Item -ItemType Directory $fontLicenses | Out-Null
+Copy-Item 'assets\fonts\OFL-*.txt' $fontLicenses
 
 # 5. Zip without FFmpeg.
 function Write-Zip([string]$zipName) {
