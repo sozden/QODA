@@ -112,6 +112,8 @@ struct Signal {
     rolloff: f32,
     /// Height above the noise floor (dB).
     level_db: f32,
+    /// False if the band received shows no noise next to the signal to compare it with.
+    level_known: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -933,7 +935,7 @@ impl QodaApp {
 
     /// Level of the QO-100 beacon above the noise if it is in the visible band (dB).
     fn beacon_level(&self) -> Option<f32> {
-        self.signals.iter().find(|s| is_beacon(s)).map(|s| s.level_db)
+        self.signals.iter().find(|s| is_beacon(s) && s.level_known).map(|s| s.level_db)
     }
 
     fn toggle_mute(&mut self) {
@@ -1133,15 +1135,16 @@ impl QodaApp {
         let (center, span) = self.frame_span();
         detect::scan(&self.smoothed, span * 1e6)
             .into_iter()
-            .filter(|d| !d.truncated)
-            .map(|d| {
+            .filter_map(|d| {
                 let found = Signal {
                     mhz: center + d.center_offset_hz / 1e6,
                     symbol_rate_ks: (d.symbol_rate() / 1e3) as f32,
                     rolloff: nearest_rolloff(d.rolloff),
                     level_db: d.snr_db,
+                    level_known: d.floor_seen,
                 };
-                beacon_at_the_edge(&found, center - span / 2.0).unwrap_or(found)
+                let found = beacon_at_the_edge(&found, center - span / 2.0).unwrap_or(found);
+                (!d.truncated || is_beacon(&found) && beacon_fits(center, span)).then_some(found)
             })
             .collect()
     }
@@ -1421,6 +1424,12 @@ fn beacon_at_the_edge(s: &Signal, band_start_mhz: f64) -> Option<Signal> {
     (cut && BEACON_MHZ - band_start_mhz < 1.8).then(|| Signal { mhz: BEACON_MHZ, symbol_rate_ks: 1500.0, rolloff: 0.20, ..s.clone() })
 }
 
+/// Whether the band received holds enough of the beacon to decode it. In 2.4 MHz it always reaches
+/// into the receiver's filter.
+fn beacon_fits(center_mhz: f64, span_mhz: f64) -> bool {
+    (BEACON_MHZ - center_mhz).abs() + 0.8 < span_mhz / 2.0
+}
+
 /// Whether `mhz` is close enough to a signal seen at `at_mhz` to be the same one.
 fn same_signal(at_mhz: f64, symbol_rate_ks: f32, mhz: f64) -> bool {
     (at_mhz - mhz).abs() < (symbol_rate_ks as f64 / 1e3 * 0.2).max(0.015)
@@ -1450,12 +1459,15 @@ mod tests {
 
     #[test]
     fn the_beacon_is_known_at_the_edge_of_the_band() {
-        let signal = |mhz, symbol_rate_ks| Signal { mhz, symbol_rate_ks, rolloff: 0.35, level_db: 9.0 };
+        let signal = |mhz, symbol_rate_ks| Signal { mhz, symbol_rate_ks, rolloff: 0.35, level_db: 9.0, level_known: true };
         let known = beacon_at_the_edge(&signal(10491.628, 1278.0), 10490.25).unwrap();
         assert!(is_beacon(&known) && known.symbol_rate_ks == 1500.0);
         // Another broadcast, and the beacon well inside the band, stay as measured.
         assert!(beacon_at_the_edge(&signal(10493.0, 1278.0), 10490.25).is_none());
         assert!(beacon_at_the_edge(&signal(10491.6, 1278.0), 10489.25).is_none());
+        // An RTL-SDR's 2.4 MHz, with the beacon in the middle, at the side and cut off.
+        assert!(beacon_fits(10491.53, 2.4) && beacon_fits(10491.8, 2.4));
+        assert!(!beacon_fits(10492.1, 2.4) && !beacon_fits(10490.9, 2.4));
     }
 
     #[test]

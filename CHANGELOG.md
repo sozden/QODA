@@ -6,6 +6,8 @@ All notable changes to QODA are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
 ### Added
 - New look in three designs, chosen beside the language and changed at once: **Graphite** (default),
   **Studio** and **Light**. Each has its own typeface, colours and waterfall; every control is in
@@ -41,7 +43,17 @@ All notable changes to QODA are listed here. The format follows
 - The first picture of a broadcast comes sooner: FFmpeg no longer throws away the first key frame.
 - At 10 MS/s the beacon was sometimes measured at 3 dB or not found at all, which made weaker
   stations look stronger than it.
-- Names of neighbouring stations above the spectrum move aside instead of being left out.
+- Names of neighbouring stations above the spectrum move aside instead of being left out, and the
+  watched station's name stands above "Locked".
+- Stations at the edge of the band are found with their right symbol rate and place: the receiver's
+  filter tilts them there, and QODA took them for narrower ones and never locked. If the measured
+  symbol rate does not lead to a lock, the usual one next to it is tried in **Show all**.
+- The beacon and other wide stations no longer stay out of the list of signals and **Show all** with
+  an RTL-SDR: next to the receiver's filter QODA took them for cut off, even in the middle of the band.
+- Strong signals no longer lose a frame now and then (a short break in the picture, seen about
+  every half minute on the beacon with an RTL-SDR): the error correction got stuck on a few
+  wrong bits next to each other, and now tries such a frame again more cautiously.
+- Samples lost by an RTL-SDR, HackRF or RSP are reported like those of a Pluto.
 - When another station takes over a frequency, QODA locks on it and shows its picture and name;
   the last picture of the station before used to stay there, frozen. After a break of a few
   seconds the same station is found again too.
@@ -243,7 +255,8 @@ First release.
 - Windows package with SoapySDR, the RTL-SDR and HackRF drivers and libiio, in two variants:
   with and without FFmpeg. `qoda --diagnose` reports what the program finds.
 
-[Unreleased]: https://github.com/sozden/QODA/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/sozden/QODA/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/sozden/QODA/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/sozden/QODA/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/sozden/QODA/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/sozden/QODA/compare/v0.1.4...v0.2.0

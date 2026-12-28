@@ -70,9 +70,13 @@ impl QodaApp {
     /// A found signal: its name or frequency, and below its symbol rate and level.
     fn signal_chip(&self, ui: &mut egui::Ui, s: &Signal, beacon: Option<f32>) -> egui::Response {
         let t = self.t();
-        let relative = beacon.filter(|_| !is_beacon(s)).map(|b| s.level_db - b);
+        let relative = beacon.filter(|_| !is_beacon(s) && s.level_known).map(|b| s.level_db - b);
         let too_strong = relative.is_some_and(|r| r > TOO_STRONG_DB);
-        let level = relative.map_or(format!("{:.1} dB", s.level_db), |r| format!("{r:+.1} dBb"));
+        let level = match relative {
+            Some(r) => format!(" · {r:+.1} dBb"),
+            None if s.level_known => format!(" · {:.1} dB", s.level_db),
+            None => String::new(),
+        };
         let title = self.station_at(s.mhz).map_or(format!("{:.3}", s.mhz), str::to_string);
         let painter = ui.painter();
         let selected = same_signal(s.mhz, s.symbol_rate_ks, self.selected_mhz);
@@ -82,7 +86,7 @@ impl QodaApp {
             (false, false) => (theme().text, theme().muted),
         };
         let title = painter.layout_no_wrap(title, strong(theme().body), title_color);
-        let details = format!("{:.0} kS/s · {level}{}", s.symbol_rate_ks, if too_strong { " !" } else { "" });
+        let details = format!("{:.0} kS/s{level}{}", s.symbol_rate_ks, if too_strong { " !" } else { "" });
         let details = painter.layout_no_wrap(details, FontId::proportional(theme().small), details_color);
         let width = title.size().x.max(details.size().x) + 20.0;
         let (rect, response) = ui.allocate_exact_size(vec2(width, 40.0), Sense::click());
@@ -171,15 +175,6 @@ impl QodaApp {
         }
         let sx = x_of(self.selected_mhz);
         painter.line_segment([pos2(sx, spec_rect.top()), pos2(sx, wf_rect.bottom())], Stroke::new(1.0, color.gamma_multiply(0.8)));
-        // Places of the labels above the signals, so that none covers another.
-        let mut taken: Vec<Rect> = Vec::new();
-        if let Some((text, tag_color)) = tag {
-            let galley = painter.layout_no_wrap(text.to_string(), strong(theme().small), theme().on_state);
-            let tag = Rect::from_center_size(pos2(sx, spec_rect.top() + 12.0), galley.size() + vec2(12.0, 4.0));
-            painter.rect_filled(tag, CornerRadius::same(theme().control_radius.min(4)), tag_color);
-            painter.galley(tag.min + vec2(6.0, 2.0), galley, theme().on_state);
-            taken.push(tag);
-        }
 
         // Spectrum: gradient fill below, line on top.
         if !self.smoothed.is_empty() {
@@ -210,7 +205,32 @@ impl QodaApp {
             painter.add(Shape::line(points, Stroke::new(1.4, theme().trace)));
         }
 
-        // Name or symbol rate above each signal found; the selected one already has its tag.
+        // Places of the labels above the signals, so that none covers another. The selected signal
+        // has a tag with the station's name, if known, above the state.
+        let mut taken: Vec<Rect> = Vec::new();
+        if let Some((state, tag_color)) = tag {
+            let lines: Vec<_> = self
+                .station_at(self.selected_mhz)
+                .into_iter()
+                .chain([state])
+                .map(|text| painter.layout_no_wrap(text.to_string(), strong(theme().small), theme().on_state))
+                .collect();
+            let width = lines.iter().map(|l| l.size().x).fold(0.0, f32::max);
+            let height: f32 = lines.iter().map(|l| l.size().y).sum();
+            let size = vec2(width + 12.0, height + 4.0);
+            let x = (sx - size.x / 2.0).min(spec_rect.right() - size.x).max(spec_rect.left());
+            let tag = Rect::from_min_size(pos2(x, spec_rect.top() + 2.0), size);
+            painter.rect_filled(tag, CornerRadius::same(theme().control_radius.min(4)), tag_color);
+            let mut y = tag.top() + 2.0;
+            for line in lines {
+                let next = y + line.size().y;
+                painter.galley(pos2(tag.center().x - line.size().x / 2.0, y), line, theme().on_state);
+                y = next;
+            }
+            taken.push(tag);
+        }
+
+        // Name or symbol rate above each other signal found.
         // A label that would cover another one moves aside, as long as it stays above its own signal;
         // one without room there, or on the dB scale on the right, is left out.
         for s in &self.signals {

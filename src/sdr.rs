@@ -356,6 +356,8 @@ struct RspRadio {
     gain: Option<f64>,
     /// Reads without samples since the last one that had some.
     silent_reads: u32,
+    /// The module reported lost samples.
+    overflow: bool,
 }
 
 impl RspRadio {
@@ -369,7 +371,7 @@ impl RspRadio {
         // which is only a few bits of the converter.
         device.write_setting("agc_setpoint", "-30")?;
         let stream = device.rx_stream::<Complex<f32>>(&[0])?;
-        Ok(Self { device, stream, model, if_hz: 0.0, gain: None, silent_reads: 0 })
+        Ok(Self { device, stream, model, if_hz: 0.0, gain: None, silent_reads: 0, overflow: false })
     }
 
     fn set_frequency(&mut self, hz: f64) -> Result<(), soapysdr::Error> {
@@ -399,7 +401,10 @@ impl RspRadio {
                 self.silent_reads = 0;
                 Ok(n)
             }
-            Err(e) if e.code == soapysdr::ErrorCode::Overflow => Ok(0),
+            Err(e) if e.code == soapysdr::ErrorCode::Overflow => {
+                self.overflow = true;
+                Ok(0)
+            }
             Err(e) if e.code == soapysdr::ErrorCode::Timeout => {
                 self.silent_reads += 1;
                 if self.silent_reads > Self::MAX_SILENT_READS { Err("no samples from the SDRplay receiver".into()) } else { Ok(0) }
@@ -411,7 +416,7 @@ impl RspRadio {
 
 /// Receiver for using all back ends the same way.
 enum Radio {
-    Soapy { device: soapysdr::Device, stream: soapysdr::RxStream<Complex<f32>>, hackrf: bool },
+    Soapy { device: soapysdr::Device, stream: soapysdr::RxStream<Complex<f32>>, hackrf: bool, overflow: bool },
     SdrPlay(RspRadio),
     Iio(IioRadio),
     File { reader: LoopReader, started: Instant, samples: u64 },
@@ -423,7 +428,7 @@ impl Radio {
             DeviceKind::Soapy | DeviceKind::HackRf => {
                 let device = soapysdr::Device::new(info.args.as_str()).map_err(|e| e.to_string())?;
                 let stream = device.rx_stream::<Complex<f32>>(&[0]).map_err(|e| e.to_string())?;
-                Radio::Soapy { device, stream, hackrf: info.kind == DeviceKind::HackRf }
+                Radio::Soapy { device, stream, hackrf: info.kind == DeviceKind::HackRf, overflow: false }
             }
             DeviceKind::SdrPlay => Radio::SdrPlay(RspRadio::open(&info.args).map_err(|e| e.to_string())?),
             DeviceKind::Iio => Radio::Iio(IioRadio::open(&info.args)?),
@@ -489,17 +494,21 @@ impl Radio {
 
     fn take_overflow(&mut self) -> bool {
         match self {
+            Radio::Soapy { overflow, .. } | Radio::SdrPlay(RspRadio { overflow, .. }) => std::mem::take(overflow),
             Radio::Iio(r) => r.take_overflow(),
-            _ => false,
+            Radio::File { .. } => false,
         }
     }
 
     /// Number of samples read; 0 on transient conditions such as overflow.
     fn read(&mut self, out: &mut [Complex<f32>]) -> Result<usize, String> {
         match self {
-            Radio::Soapy { stream, .. } => match stream.read(&mut [out], 1_000_000) {
+            Radio::Soapy { stream, overflow, .. } => match stream.read(&mut [out], 1_000_000) {
                 Ok(n) => Ok(n),
-                Err(e) if e.code == soapysdr::ErrorCode::Overflow => Ok(0),
+                Err(e) if e.code == soapysdr::ErrorCode::Overflow => {
+                    *overflow = true;
+                    Ok(0)
+                }
                 Err(e) => Err(e.to_string()),
             },
             Radio::SdrPlay(r) => r.read(out),

@@ -9,6 +9,7 @@ use super::{
     AFC_SETTLE, Instant, LockState, QodaApp, RESTART_DELAY, Signal, frequency_error, lock_state, same_signal, show_video,
 };
 use crate::decoder::Decoder;
+use qoda::detect;
 use qoda::dvbs2::receiver::ReceiverStats;
 use qoda::ui::{Icon, digits, draw_icon, strong, theme};
 
@@ -20,8 +21,8 @@ const MAX_PICTURES: usize = 9;
 const SCANS_TO_APPEAR: u32 = 3;
 /// A picture goes this long after its broadcast left the spectrum.
 const GONE_AFTER: Duration = Duration::from_secs(8);
-/// Without a lock after this long, a new symbol rate or frequency measured on the spectrum is tried.
-const NO_LOCK_AFTER: Duration = Duration::from_secs(6);
+/// Without a lock for this long (seconds), a new symbol rate or frequency measured on the spectrum is tried.
+const NO_LOCK_AFTER: f32 = 6.0;
 const GAP: f32 = 4.0;
 
 /// A broadcast decoded beside the watched one.
@@ -39,10 +40,19 @@ pub(super) struct Tile {
     pub tuning: (f64, f64),
 }
 
-/// Whether a decoder has had its time and the signal now has another symbol rate or centre.
-fn outdated(mhz: f64, symbol_rate_ks: f32, started: Instant, s: &Signal) -> bool {
+/// The symbol rate to try next at a signal whose decoder has been without a lock for long, or None
+/// to go on with this one. A short loss of a good signal is no reason to change anything.
+fn next_try(mhz: f64, symbol_rate_ks: f32, unlocked_s: f32, s: &Signal) -> Option<f32> {
+    let rate = other_rate(symbol_rate_ks, s.symbol_rate_ks);
     let moved = (mhz - s.mhz).abs() * 1e3 > symbol_rate_ks as f64 * 0.1;
-    started.elapsed() > NO_LOCK_AFTER && (s.symbol_rate_ks != symbol_rate_ks || moved)
+    (unlocked_s > NO_LOCK_AFTER && (rate != symbol_rate_ks || moved)).then_some(rate)
+}
+
+/// The common rate near the measured one and the measured one itself take turns: the width of a
+/// signal at the edge of the band or between strong neighbours is not always measured right.
+fn other_rate(tried_ks: f32, measured_ks: f32) -> f32 {
+    let common = detect::nearest_common_rate(measured_ks as f64 * 1e3).map(|r| (r / 1e3) as f32);
+    common.filter(|c| *c != tried_ks).unwrap_or(measured_ks)
 }
 
 impl Tile {
@@ -51,9 +61,9 @@ impl Tile {
         f(&self.decoder.status.lock().unwrap().stats)
     }
 
-    /// Not locked, while the spectrum shows something else than the decoder was started for.
-    fn outdated(&self, s: &Signal) -> bool {
-        outdated(self.mhz, self.symbol_rate_ks, self.started, s) && !self.read(|s| s.locked)
+    /// The symbol rate to try next, if the decoder has not locked.
+    fn next_try(&self, s: &Signal) -> Option<f32> {
+        next_try(self.mhz, self.symbol_rate_ks, self.read(|s| s.unlocked_s), s)
     }
 
     fn is(&self, s: &Signal) -> bool {
@@ -178,12 +188,13 @@ impl QodaApp {
         // The watched broadcast follows the spectrum in the same way as the others, unless another
         // signal has been selected meanwhile.
         if let (Some(d), Some((mhz, rate)), None) = (&self.decoder, self.watched, self.pending_restart) {
-            let locked = d.status.lock().unwrap().stats.locked;
+            let unlocked_s = d.status.lock().unwrap().stats.unlocked_s;
             let now = signals.iter().find(|s| same_signal(mhz, rate.max(s.symbol_rate_ks), s.mhz));
             let selected = same_signal(mhz, rate, self.selected_mhz);
-            if let Some(s) = now.filter(|s| !locked && selected && outdated(mhz, rate, self.watch_started, s)) {
+            let next = now.and_then(|s| Some((s, next_try(mhz, rate, unlocked_s, s)?)));
+            if let Some((s, rate)) = next.filter(|_| selected) {
                 let tab = self.tab;
-                (self.selected_mhz, self.symbol_rate_ks, self.rolloff) = (s.mhz, s.symbol_rate_ks, s.rolloff);
+                (self.selected_mhz, self.symbol_rate_ks, self.rolloff) = (s.mhz, rate, s.rolloff);
                 self.start_watch(ctx);
                 self.tab = tab;
                 changed = true;
@@ -192,16 +203,16 @@ impl QodaApp {
 
         let main = self.watched;
         let is_main = |mhz: f64, rate: f32| main.is_some_and(|(m, r)| same_signal(m, r.max(rate), mhz));
-        let mut other_rate = Vec::new();
+        let mut again = Vec::new();
         for (i, tile) in self.mosaic.tiles.iter_mut().enumerate() {
             let Some(s) = signals.iter().find(|s| tile.is(s)) else { continue };
             tile.seen = Instant::now();
-            if tile.outdated(s) {
-                (tile.mhz, tile.symbol_rate_ks, tile.rolloff) = (s.mhz, s.symbol_rate_ks, s.rolloff);
-                other_rate.push(i);
+            if let Some(rate) = tile.next_try(s) {
+                (tile.mhz, tile.symbol_rate_ks, tile.rolloff) = (s.mhz, rate, s.rolloff);
+                again.push(i);
             }
         }
-        for i in other_rate {
+        for i in again {
             self.restart_tile(ctx, i);
             changed = true;
         }
@@ -431,6 +442,20 @@ fn grid(rect: Rect, n: usize) -> Vec<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_measured_rate_and_the_common_one_take_turns() {
+        assert_eq!(other_rate(305.0, 308.0), 333.0);
+        assert_eq!(other_rate(333.0, 308.0), 308.0);
+        assert_eq!(other_rate(333.0, 333.0), 333.0);
+        assert_eq!(other_rate(305.0, 333.0), 333.0);
+        // Measured 6 % off the rate it is decoded at, a signal that fades for a moment keeps it.
+        let s = Signal { mhz: 10_496.72, symbol_rate_ks: 469.0, level_db: 0.0, level_known: true, rolloff: 0.2 };
+        assert_eq!(next_try(10_496.72, 500.0, 1.0, &s), None);
+        assert_eq!(next_try(10_496.72, 500.0, 7.0, &s), Some(469.0));
+        // Nothing common near it.
+        assert_eq!(other_rate(700.0, 710.0), 710.0);
+    }
 
     #[test]
     fn pictures_fit_and_do_not_overlap() {

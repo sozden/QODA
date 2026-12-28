@@ -10,6 +10,12 @@ The name comes from **QO**-100 and **DA**TV.
 
 ![QODA decoding a QO-100 DATV broadcast](docs/screenshot.png)
 
+**Show all**: four broadcasts decoded at the same time with a single RTL-SDR.
+
+![Four QO-100 broadcasts at once with an RTL-SDR](docs/show-all.png)
+
+<sub>On the air: DG4DUL, F6FKP, G0NYM and M0PIT, received through QO-100 on 28 December 2026. If you are in a picture here and would rather not be, please [open an issue](https://github.com/sozden/QODA/issues) and it will be removed.</sub>
+
 ## Features
 
 - Works with RTL-SDR, HackRF and other receivers through SoapySDR, and with ADALM-Pluto / LibreSDR directly through libiio (tested with RTL-SDR, HackRF One and LibreSDR over Ethernet); Plutos on USB and in the network are found by themselves
@@ -84,11 +90,35 @@ Install the [SDRplay API](https://www.sdrplay.com/api/) (3.x) first; it holds th
 
 ## Requirements
 
+### Computer
+
+QODA decodes in software on the processor; the graphics card only draws the window. 64-bit Windows 10 or 11, Linux or macOS.
+
+| | One broadcast | **Show all**, whole transponder |
+|---|---|---|
+| Processor | 2 cores / 4 threads | 4 cores / 8 threads or more |
+| Memory | 4 GB | 8 GB |
+| Link to the receiver | USB 2.0 | gigabit Ethernet by cable (about 400 Mbit/s at 12 MS/s) |
+
+These are recommendations estimated from the measurements below, not limits tried on such computers. If the computer is too slow, QODA says that samples are being lost: close other programs, or choose a lower sample rate.
+
+Measured on the computer QODA is developed on: AMD Ryzen 5 7500F (6 cores / 12 threads), 32 GB, NVIDIA GeForce GT 1030, Windows 11. No frames of the watched broadcast were lost in the LibreSDR measurements.
+
+| Receiver | Watching | Processor threads in use | Memory |
+|---|---|---|---|
+| RTL-SDR, 2.4 MS/s | four broadcasts of 333 kS/s | about 1 | not measured |
+| LibreSDR, 12 MS/s | one broadcast (1500 kS/s) | about 1.2 | 350 MB |
+| LibreSDR, 12 MS/s | six to seven broadcasts | about 4 | 700 MB |
+
+Limited to two cores (4 threads) of this fast processor, QODA still showed six broadcasts at 12 MS/s, but with the processor almost fully loaded. An older processor needs more cores for the same.
+
+### Receiver and software
+
 - A dish pointed at QO-100, an LNB (horizontal polarisation, 18 V) and an SDR receiver. QO-100 DATV broadcasts are usually 1.5 MS/s or less, so even an RTL-SDR is enough.
 - [SoapySDR](https://github.com/pothosware/SoapySDR) and the driver module for your receiver. On Windows the easiest way is [PothosSDR](https://downloads.myriadrf.org/builds/PothosSDR/); add its `bin` folder to `PATH`.
 - [FFmpeg](https://ffmpeg.org/) for video and audio (`ffmpeg` and `ffplay` in `PATH`). On Windows: `winget install Gyan.FFmpeg`.
 
-**Note for RTL-SDR on Windows:** the old `rtlsdr.dll` that comes with PothosSDR 2021 can crash when the stream is stopped. Copy `rtlsdr.dll`, `pthreadVC2.dll` and `msvcr100.dll` from the `x64` folder of a [RTL-SDR Blog release](https://github.com/rtlsdrblog/rtl-sdr-blog/releases) next to `qoda.exe`.
+**Note for RTL-SDR on Windows:** this concerns only a QODA you build yourself; the packages contain the newer driver. With the old `rtlsdr.dll` that comes with PothosSDR 2021, QODA can crash when the receiver is stopped or tuned to another frequency. Copy `rtlsdr.dll`, `pthreadVC2.dll` and `msvcr100.dll` from the `x64` folder of a [RTL-SDR Blog release](https://github.com/rtlsdrblog/rtl-sdr-blog/releases) next to `qoda.exe`.
 
 ## Building
 
@@ -110,7 +140,7 @@ Tuning:
 - In the frequency displays, scroll over a digit to change that digit; clicking its upper half increases it, the lower half decreases it.
 - In the spectrum, the mouse wheel moves the selection by 10 kHz (100 kHz with Shift); dragging moves the receiver.
 - **Whole wideband transponder** shows all of it at 12 MS/s with a Pluto or LibreSDR on gigabit Ethernet. If the status bar says *losing samples*, choose a lower rate or press **Narrow to this broadcast**; over USB 2.0 a Pluto keeps up with only about 4–5 MS/s.
-- **Show all**, above the spectrum on the right, decodes every broadcast in the spectrum at once (up to 9, fewer on a processor with fewer threads). Click a picture to hear it, double-click it to watch it alone. Each broadcast adds its own decoding and video load, and only broadcasts inside the received band can be shown: with an RTL-SDR that is 2.4 MHz of the transponder.
+- **Show all**, above the spectrum on the right, decodes every broadcast in the spectrum at once (up to 9, fewer on a processor with fewer threads). Click a picture to hear it, double-click it to watch it alone. Each broadcast adds its own decoding and video load, and only broadcasts inside the received band can be shown: with an RTL-SDR that is about 2 MHz of the transponder, usually one to four broadcasts.
 - While watching, the decoder restarts with the new settings half a second after you stop changing them.
 
 Keys: **F** or **F11** full screen, **Esc** leaves it, **M** mutes. On the command line, `qoda --start` starts the receiver used last and `qoda --watch 10491.5` also watches the broadcast at that frequency, and `qoda --all` shows all broadcasts at once.
@@ -209,6 +239,11 @@ QODA is developed by the **yAtölye** (yeniden atölye) working group.
 
 Adı **QO**-100 ve **DA**TV'den gelir.
 
+**Tümünü göster**: tek bir RTL-SDR ile aynı anda çözülen dört yayın.
+
+![RTL-SDR ile aynı anda dört QO-100 yayını](docs/show-all.png)
+
+<sub>Yayındakiler: DG4DUL, F6FKP, G0NYM ve M0PIT; 28 Aralık 2026'da QO-100 üzerinden alındı. Buradaki bir görüntüde siz varsanız ve yer almak istemiyorsanız [bir issue açın](https://github.com/sozden/QODA/issues), kaldırılır.</sub>
 
 
 ### Özellikler
@@ -285,11 +320,35 @@ Pluto veya LibreSDR için libiio'yu [Analog Devices sürümlerinden](https://git
 
 ### Gereksinimler
 
+#### Bilgisayar
+
+QODA çözme işini yazılımla, işlemcide yapar; ekran kartı yalnız pencereyi çizer. 64 bit Windows 10 ya da 11, Linux veya macOS.
+
+| | Tek yayın | **Tümünü göster**, bütün transponder |
+|---|---|---|
+| İşlemci | 2 çekirdek / 4 iş parçacığı | 4 çekirdek / 8 iş parçacığı ya da fazlası |
+| Bellek | 4 GB | 8 GB |
+| Alıcı bağlantısı | USB 2.0 | kabloyla gigabit Ethernet (12 MS/s'de yaklaşık 400 Mbit/s) |
+
+Bunlar aşağıdaki ölçümlerden tahmin edilmiş önerilerdir, böyle bilgisayarlarda denenmiş sınırlar değildir. Bilgisayar yetişemezse QODA örnek kaybı olduğunu yazar: diğer programları kapatın ya da daha düşük bir örnekleme hızı seçin.
+
+Ölçümler QODA'nın geliştirildiği bilgisayarda yapıldı: AMD Ryzen 5 7500F (6 çekirdek / 12 iş parçacığı), 32 GB, NVIDIA GeForce GT 1030, Windows 11. LibreSDR ölçümlerinde izlenen yayında çerçeve kaybı olmadı.
+
+| Alıcı | İzlenen | Kullanılan iş parçacığı | Bellek |
+|---|---|---|---|
+| RTL-SDR, 2,4 MS/s | 333 kS/s'lik dört yayın | yaklaşık 1 | ölçülmedi |
+| LibreSDR, 12 MS/s | tek yayın (1500 kS/s) | yaklaşık 1,2 | 350 MB |
+| LibreSDR, 12 MS/s | altı–yedi yayın | yaklaşık 4 | 700 MB |
+
+QODA bu hızlı işlemcinin iki çekirdeğiyle (4 iş parçacığı) sınırlandığında da 12 MS/s'de altı yayını gösterdi, ama işlemci neredeyse tam doluydu. Daha eski bir işlemcide aynı iş için daha çok çekirdek gerekir.
+
+#### Alıcı ve yazılım
+
 - QO-100'e bakan bir çanak, LNB (yatay polarizasyon, 18 V) ve bir SDR alıcı. QO-100 DATV yayınları genelde 1.5 MS/s ve altında olduğu için RTL-SDR bile yeterli.
 - [SoapySDR](https://github.com/pothosware/SoapySDR) ve alıcınızın sürücü modülü. Windows'ta en kolayı [PothosSDR](https://downloads.myriadrf.org/builds/PothosSDR/); `bin` klasörünü `PATH`'e ekleyin.
 - Video ve ses için [FFmpeg](https://ffmpeg.org/) (`ffmpeg` ve `ffplay` `PATH`'te). Windows'ta: `winget install Gyan.FFmpeg`.
 
-**Windows'ta RTL-SDR için not:** PothosSDR 2021 ile gelen eski `rtlsdr.dll` akış durdurulurken çökebiliyor. [RTL-SDR Blog sürümlerinden](https://github.com/rtlsdrblog/rtl-sdr-blog/releases) `x64` klasöründeki `rtlsdr.dll`, `pthreadVC2.dll` ve `msvcr100.dll` dosyalarını `qoda.exe`'nin yanına koyun.
+**Windows'ta RTL-SDR için not:** bu yalnız kendi derlediğiniz QODA için geçerlidir, paketlerde yeni sürücü vardır. PothosSDR 2021 ile gelen eski `rtlsdr.dll` ile QODA, alıcı durdurulurken veya frekans değişirken çökebiliyor. [RTL-SDR Blog sürümlerinden](https://github.com/rtlsdrblog/rtl-sdr-blog/releases) `x64` klasöründeki `rtlsdr.dll`, `pthreadVC2.dll` ve `msvcr100.dll` dosyalarını `qoda.exe`'nin yanına koyun.
 
 ### Derleme
 
@@ -311,7 +370,7 @@ Ayar:
 - Frekans göstergelerinde bir rakamın üzerinde tekerlek o rakamı değiştirir; rakamın üst yarısına tıklamak artırır, alt yarısı azaltır.
 - Spektrumda tekerlek seçimi 10 kHz (Shift ile 100 kHz) kaydırır; sürüklemek alıcıyı kaydırır.
 - **Tüm geniş bant transponderi**, gigabit Ethernet'teki Pluto veya LibreSDR ile 12 MS/s'de transponderin tamamını gösterir. Durum çubuğunda *örnek kaybı var* yazıyorsa daha düşük bir hız seçin ya da **Bu yayına daralt**'a basın; USB 2.0 üzerinden Pluto ancak 4–5 MS/s'ye yetişir.
-- Spektrumun sağ üstündeki **Tümünü göster**, spektrumdaki bütün yayınları aynı anda çözer (en çok 9, iş parçacığı az olan işlemcide daha az). Bir görüntüye tıklayınca sesi gelir, çift tıklayınca tek başına izlenir. Her yayın kendi çözme ve video yükünü ekler. Yalnızca alınan bandın içindeki yayınlar gösterilebilir: RTL-SDR'de bu, transponderin 2,4 MHz'idir.
+- Spektrumun sağ üstündeki **Tümünü göster**, spektrumdaki bütün yayınları aynı anda çözer (en çok 9, iş parçacığı az olan işlemcide daha az). Bir görüntüye tıklayınca sesi gelir, çift tıklayınca tek başına izlenir. Her yayın kendi çözme ve video yükünü ekler. Yalnızca alınan bandın içindeki yayınlar gösterilebilir: RTL-SDR'de bu, transponderin yaklaşık 2 MHz'idir; çoğu zaman bir ile dört yayın.
 - İzlerken çözücü, ayarları değiştirmeyi bıraktıktan yarım saniye sonra yeni ayarla yeniden başlar.
 
 Tuşlar: **F** ya da **F11** tam ekran, **Esc** tam ekrandan çıkış, **M** sesi kapatma. Komut satırında `qoda --start` son kullanılan alıcıyı başlatır, `qoda --watch 10491.5` ayrıca o frekanstaki yayını izler, `qoda --all` bütün yayınları birlikte gösterir.

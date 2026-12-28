@@ -11,7 +11,7 @@ const COMMON_SYMBOL_RATES: [f64; 9] = [
     33_000.0, 66_000.0, 125_000.0, 250_000.0, 333_000.0, 500_000.0, 1_000_000.0, 1_500_000.0, 2_000_000.0,
 ];
 /// Relative difference allowed for rounding a measured rate to a common value.
-const SNAP_TOLERANCE: f64 = 0.06;
+const SNAP_TOLERANCE: f64 = 0.07;
 /// Minimum level above the floor for something to count as a signal (dB). QPSK 1/2 decodes
 /// about 1 dB above the floor, and a 60 cm dish shows the QO-100 beacon only ~4 dB above it.
 const MIN_SNR_DB: f32 = 3.0;
@@ -30,6 +30,11 @@ const SHOULDER_PATIENCE_SHARE: f64 = 0.1;
 /// A plateau centred in the spectrum and wider than this share of the sample rate is the
 /// receiver's passband over the transponder noise, not a signal.
 const PASSBAND_SHARE: f64 = 0.72;
+/// The receiver's filter tilts a signal at the edge of the band by up to this much over its width (dB).
+const MAX_TILT_DB: f64 = 5.0;
+/// Next to the receiver's filter skirts a signal is whole if it ends within this share of the way
+/// from the centre to the end of the spectrum.
+const WHOLE_SHARE: f64 = 0.85;
 /// Maximum number of signals searched for in a scan.
 const MAX_SIGNALS: usize = 32;
 
@@ -45,8 +50,11 @@ pub struct Detection {
     pub rolloff: f32,
     /// Height of the flat top above the noise floor (dB).
     pub snr_db: f32,
-    /// The signal touches the edge of the spectrum; the measurement may be incomplete.
+    /// The signal reaches into the edge of the spectrum; the measurement may be incomplete.
     pub truncated: bool,
+    /// The noise next to the signal is in the spectrum on at least one side. Without it `snr_db`
+    /// is the height above the receiver's filter skirts.
+    pub floor_seen: bool,
 }
 
 impl Detection {
@@ -54,6 +62,13 @@ impl Detection {
     pub fn symbol_rate(&self) -> f64 {
         self.common_symbol_rate.unwrap_or(self.measured_symbol_rate)
     }
+}
+
+/// The common symbol rate closest to a measured one, if it is anywhere near. Used when a decoder
+/// does not lock at the measured rate.
+pub fn nearest_common_rate(measured: f64) -> Option<f64> {
+    let off = |r: &f64| (measured - r).abs() / r;
+    COMMON_SYMBOL_RATES.iter().copied().min_by(|a, b| off(a).total_cmp(&off(b))).filter(|r| off(r) <= 0.2)
 }
 
 /// Searches a centred dB spectrum for the signal containing bin `guess`.
@@ -158,10 +173,14 @@ fn detect_smoothed(s: &[f32], bin_hz: f64, guess: usize) -> Option<(Detection, (
     // the floor and takes in the skirts too, so subtract the noise power first.
     // The noise under the signal is taken as the mean of the two sides: on a transponder edge or
     // next to the receiver's filter slope the two differ, and the higher one makes the width too narrow.
+    // Near the band's edge the filter also tilts the signal itself, which moves both edges the
+    // same way and makes it look narrower; level it first.
+    let (s, plateau) = level(s, left, right);
+    let (floor_left, floor_right) = (s[valley_left], s[valley_right]);
     let lin = |db: f32| 10f64.powf(db as f64 / 10.0);
     let noise = (lin(floor_left) + lin(floor_right)) / 2.0;
     let half = (10.0 * ((lin(plateau) + noise) / 2.0).log10()) as f32;
-    (left, right) = edges(s, guess, half);
+    (left, right) = edges(&s, guess, half);
     let measured = (right - left) * bin_hz;
     if !(MIN_SYMBOL_RATE..=MAX_SYMBOL_RATE).contains(&measured) || right - left < 3.0 {
         return None;
@@ -174,12 +193,18 @@ fn detect_smoothed(s: &[f32], bin_hz: f64, guess: usize) -> Option<(Detection, (
     if (right - left) > PASSBAND_SHARE * n as f64 && centre.abs() < 0.05 * n as f64 {
         return None;
     }
-    let (fl, fr) = edges(s, guess, floor + 3.0_f32.min(snr / 2.0));
+    let (fl, fr) = edges(&s, guess, floor_left.max(floor_right) + 3.0_f32.min(snr / 2.0));
     let rolloff = (((fr - fl) / (right - left)) as f32 - 1.0).clamp(0.0, 0.5);
     let common = COMMON_SYMBOL_RATES
         .iter()
         .copied()
         .find(|r| ((measured - r) / r).abs() <= SNAP_TOLERANCE);
+
+    // Where no floor was found on a side, the signal runs into the receiver's filter skirt. With
+    // 2.4 MS/s that happens to every wide signal, wherever it is. One cut by the skirt measures
+    // too narrow, and rarely a common rate.
+    let reach = centre.abs() + common.unwrap_or(measured) * (1.0 + rolloff as f64) / 2.0 / bin_hz;
+    let whole = !(end_left || end_right) || common.is_some() && reach <= WHOLE_SHARE * n as f64 / 2.0;
 
     let detection = Detection {
         center_offset_hz: ((left + right) / 2.0 - n as f64 / 2.0) * bin_hz,
@@ -187,10 +212,34 @@ fn detect_smoothed(s: &[f32], bin_hz: f64, guess: usize) -> Option<(Detection, (
         common_symbol_rate: common,
         rolloff,
         snr_db: snr,
-        truncated: end_left || end_right || fl <= 0.5 || fr >= n as f64 - 1.5,
+        truncated: !whole || fl <= 0.5 || fr >= n as f64 - 1.5,
+        floor_seen: !(end_left && end_right),
     };
     // The signal's area extends to the valleys so the scan does not restart from the skirts.
     Some((detection, (valley_left, valley_right)))
+}
+
+/// The spectrum with the slope of a signal's flat top taken out around it, and the top's level then.
+fn level(s: &[f32], left: f64, right: f64) -> (Vec<f32>, f32) {
+    let (centre, width) = ((left + right) / 2.0, right - left);
+    let median = |from: f64, to: f64| {
+        let a = (from.round() as usize).min(s.len() - 1);
+        let mut part = s[a..(to.round() as usize).clamp(a + 1, s.len())].to_vec();
+        part.sort_by(f32::total_cmp);
+        part[part.len() / 2]
+    };
+    // The inner 60 % is flat with every roll-off; its halves are 30 % of the width apart. Medians
+    // are not misled by a carrier leaking through in the signal.
+    let slope = (median(centre, centre + 0.3 * width) - median(centre - 0.3 * width, centre)) as f64 / (0.3 * width);
+    // Steeper than the filter gets: this is the flank of something else, not a flat top.
+    let slope = if (slope * width).abs() > MAX_TILT_DB { 0.0 } else { slope };
+    let levelled = (0..s.len())
+        .map(|i| s[i] - (slope * (i as f64 + 0.5 - centre).clamp(-0.6 * width, 0.6 * width)) as f32)
+        .collect::<Vec<f32>>();
+    let (a, b) = (left as usize, (right.ceil() as usize).clamp(left as usize + 1, s.len()));
+    let mut core = levelled[a..b].to_vec();
+    core.sort_by(f32::total_cmp);
+    (levelled, core[core.len() * 3 / 4])
 }
 
 /// Walks from `start` in direction `dir` while the spectrum falls; stops when no new
@@ -368,6 +417,70 @@ mod tests {
         assert_eq!(found[1].common_symbol_rate, Some(500e3), "{found:?}");
     }
 
+    /// Gain (dB) of a filter given by points at offsets (MHz) from the band's centre.
+    fn filter_gain(points: &[(f64, f64)], f: f64) -> f64 {
+        let (first, last) = (points[0], points[points.len() - 1]);
+        if f <= first.0 || f >= last.0 {
+            return if f <= first.0 { first.1 } else { last.1 };
+        }
+        let w = points.windows(2).find(|w| f < w[1].0).unwrap();
+        w[0].1 + (w[1].1 - w[0].1) * (f - w[0].0) / (w[1].0 - w[0].0)
+    }
+
+    /// A station at the upper edge of a 10 MS/s band, 4 MHz off the centre: the receiver's filter
+    /// lowers its right side by 2 dB, and at −3 dB it looks only 305 kHz wide.
+    #[test]
+    fn measures_symbol_rate_of_a_signal_tilted_by_the_receivers_filter() {
+        // As seen with a LibreSDR on DH1RK's broadcast.
+        const FILTER: [(f64, f64); 10] = [
+            (3.75, 0.0), (3.85, -0.1), (3.95, -0.4), (4.0, -0.8), (4.05, -1.4), (4.1, -2.0),
+            (4.15, -2.9), (4.2, -4.0), (4.3, -5.5), (4.4, -7.0),
+        ];
+        let (n, fs) = (4096, 10e6);
+        let mut seed = 1u32;
+        for mirrored in [1.0, -1.0] {
+            let signal = rc_spectrum(n, fs, mirrored * 4.0e6, 333e3, 0.2, 8.0);
+            for round in 0..500 {
+                let db: Vec<f32> = (0..n)
+                    .map(|i| {
+                        let f = ((i as f64 + 0.5) / n as f64 - 0.5) * 10.0;
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let ripple = ((seed >> 16) as f64 / 32_768.0 - 1.0) * 0.5;
+                        signal[i] + (filter_gain(&FILTER, f * mirrored) + ripple) as f32
+                    })
+                    .collect();
+                let found = scan(&db, fs);
+                assert_eq!(found.len(), 1, "round {round}: {found:?}");
+                assert_eq!(found[0].common_symbol_rate, Some(333e3), "round {round}: {found:?}");
+                assert!((found[0].center_offset_hz.abs() - 4.0e6).abs() < 12e3, "round {round}: {found:?}");
+            }
+        }
+    }
+
+    /// With 2.4 MS/s the receiver's filter skirts are close to every wide signal.
+    #[test]
+    fn a_whole_signal_next_to_the_filter_skirts_is_not_truncated() {
+        // As seen with an RTL-SDR (R820T).
+        const FILTER: [(f64, f64); 8] =
+            [(-1.2, -30.0), (-1.09, -8.0), (-1.01, -2.0), (-0.94, 0.0), (0.94, 0.0), (1.01, -2.0), (1.09, -8.0), (1.2, -30.0)];
+        let (n, fs) = (4096, 2.4e6);
+        let found = |offset: f64, rs: f64| {
+            let signal = rc_spectrum(n, fs, offset, rs, 0.2, 10.0);
+            let db: Vec<f32> =
+                (0..n).map(|i| signal[i] + filter_gain(&FILTER, ((i as f64 + 0.5) / n as f64 - 0.5) * 2.4) as f32).collect();
+            scan(&db, fs).into_iter().max_by(|a, b| a.measured_symbol_rate.total_cmp(&b.measured_symbol_rate)).expect("a signal")
+        };
+        for (offset, rs) in [(0.0, 1.5e6), (0.05e6, 1.5e6), (-0.05e6, 1.5e6), (0.6e6, 500e3), (-0.6e6, 500e3), (0.0, 500e3)] {
+            let d = found(offset, rs);
+            assert!(!d.truncated && d.common_symbol_rate == Some(rs), "{offset}: {d:?}");
+            assert!((d.center_offset_hz - offset).abs() < 20e3, "{offset}: {d:?}");
+        }
+        // Half of it is outside.
+        for offset in [1.1e6, -1.1e6] {
+            assert!(found(offset, 500e3).truncated, "{offset}: {:?}", found(offset, 500e3));
+        }
+    }
+
     /// The QO-100 beacon at the lower edge of a 10 MS/s band: the receiver's filter tilts its left
     /// shoulder so gently that the search for the floor must not stop there.
     #[test]
@@ -384,9 +497,7 @@ mod tests {
             let db: Vec<f32> = (0..n)
                 .map(|i| {
                     let f = ((i as f64 + 0.5) / n as f64 - 0.5) * 10.0;
-                    let gain = FILTER.windows(2).find(|w| f < w[1].0).map_or(0.0, |w| {
-                        w[0].1 + (w[1].1 - w[0].1) * (f - w[0].0) / (w[1].0 - w[0].0)
-                    });
+                    let gain = filter_gain(&FILTER, f);
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     let ripple = ((seed >> 16) as f64 / 32_768.0 - 1.0) * 0.5;
                     beacon[i] + (gain + ripple) as f32

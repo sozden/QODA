@@ -37,6 +37,14 @@ const MAX_LLR: f32 = 30.0;
 /// lost frames on a strong beacon recording. Weak signals give smaller LLRs, so this costs no sensitivity.
 const MAX_CHANNEL_LLR: f32 = 10.0;
 
+/// On a strong signal a frame that got stuck is tried again with the input LLRs scaled to this mean
+/// and clipped to it. Neighbouring bits that are wrong, as after a dip of a few symbols, then no
+/// longer outweigh the parity checks: scaling helps if they are weak, clipping if they look certain.
+const CAUTIOUS_LLR: f32 = 4.0;
+/// Mean input |LLR| from which a signal is strong enough for that. A weak one has nothing to spare,
+/// and frames without hope should not cost more time.
+const CAUTIOUS_FROM_LLR: f32 = 8.0;
+
 /// φ is its own inverse, so the same table serves both directions.
 #[inline]
 fn phi(table: &[f32], x: f32) -> f32 {
@@ -146,17 +154,28 @@ impl LdpcCode {
 
     /// `llr`: log-likelihood ratio for each bit (positive → 0).
     ///
-    /// Belief propagation first; if it fails, normalized min-sum. On real signals an occasional
+    /// Belief propagation first; if it fails, again more cautiously, then normalized min-sum. On real signals an occasional
     /// frame defeats belief propagation but not min-sum, which does not rely on the LLR scale.
-    /// The second attempt only costs time on frames that failed.
+    /// The other attempts only cost time on frames that failed.
     pub fn decode(&self, llr: &[f32], max_iterations: usize) -> Decoded {
         assert_eq!(llr.len(), self.n);
         let first = self.run(llr, max_iterations, CheckUpdate::BeliefPropagation);
         if first.converged {
             return first;
         }
-        let second = self.run(llr, max_iterations, CheckUpdate::MinSum);
-        Decoded { iterations: first.iterations + second.iterations, ..second }
+        let mut iterations = first.iterations;
+        let mean = llr.iter().map(|l| l.abs()).sum::<f32>() / llr.len() as f32;
+        if mean > CAUTIOUS_FROM_LLR {
+            let softer: Vec<f32> =
+                llr.iter().map(|l| (l * CAUTIOUS_LLR / mean).clamp(-CAUTIOUS_LLR, CAUTIOUS_LLR)).collect();
+            let cautious = self.run(&softer, max_iterations, CheckUpdate::BeliefPropagation);
+            iterations += cautious.iterations;
+            if cautious.converged {
+                return Decoded { iterations, ..cautious };
+            }
+        }
+        let last = self.run(llr, max_iterations, CheckUpdate::MinSum);
+        Decoded { iterations: iterations + last.iterations, ..last }
     }
 
     fn run(&self, llr: &[f32], max_iterations: usize, update: CheckUpdate) -> Decoded {
@@ -250,6 +269,33 @@ mod tests {
         let mut rng = Lcg(5);
         let info: Vec<u8> = (0..code.k).map(|_| rng.next_bit()).collect();
         assert!(code.is_codeword(&code.encode(&info)));
+    }
+
+    /// A strong signal with a few wrong bits next to each other: belief propagation got stuck on the
+    /// last handful of them. Seen on the beacon with an RTL-SDR, there with weak wrong bits.
+    #[test]
+    fn corrects_neighbouring_wrong_bits_on_a_strong_signal() {
+        let code = crate::dvbs2::fec::FecParams::new((4, 5), false).unwrap().ldpc();
+        let mut rng = Lcg(21);
+        let info: Vec<u8> = (0..code.k).map(|_| rng.next_bit()).collect();
+        let word = code.encode(&info);
+        let mut number = |below: usize| (0..20).fold(0usize, |n, _| n << 1 | rng.next_bit() as usize) % below;
+        for round in 0..60 {
+            let mut llr: Vec<f32> =
+                word.iter().map(|&b| (8.0 + number(180) as f32 / 10.0) * if b == 0 { 1.0 } else { -1.0 }).collect();
+            for _ in 0..120 {
+                let i = number(code.n);
+                llr[i] *= -0.4;
+            }
+            let run = code.k + number(code.n - code.k - 16);
+            if round % 2 == 0 {
+                llr[run..run + 5].iter_mut().for_each(|l| *l = -1.5 * *l);
+            } else {
+                llr[run..run + 16].iter_mut().for_each(|l| *l = l.signum() * (2.0 - number(70) as f32 / 10.0));
+            }
+            let out = code.decode(&llr, 50);
+            assert!(out.converged && out.bits == word, "round {round}: stuck after {} iterations", out.iterations);
+        }
     }
 
     #[test]

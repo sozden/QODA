@@ -102,6 +102,8 @@ pub struct ReceiverStats {
     pub ldpc_iterations: usize,
     /// TS continuity counter discontinuities (packets missing from the broadcast).
     pub ts_cc_errors: u64,
+    /// How long there has been no lock (seconds of signal), also before the first one.
+    pub unlocked_s: f32,
     /// Locks after a longer time without one; what follows may be another station.
     pub broadcasts: u32,
     /// Service name, provider and streams read from the DVB tables.
@@ -253,6 +255,7 @@ impl Receiver {
             }
         }
         self.frame_sync();
+        self.stats.unlocked_s = if self.stats.locked { 0.0 } else { (self.unlocked as f64 / self.cfg.symbol_rate) as f32 };
         self.collect(ts, self.submitted - self.emitted > MAX_LDPC_BACKLOG);
     }
 
@@ -664,6 +667,7 @@ mod tests {
             }
             let (end, first) = decode_esn0(&symbols, 11.0, 5, start - 10_000);
             assert!(first.frames_ok >= 4 && !first.locked, "{shift}: {} at first", first.frames_ok);
+            assert!(first.unlocked_s > 0.0 && end.unlocked_s < 0.1, "{shift}: {} and {} s", first.unlocked_s, end.unlocked_s);
             let second = end.frames_ok - first.frames_ok;
             assert!(second >= 6, "{shift} after {gap}: {second} of the next station, {} failed", end.frames_failed);
         }
