@@ -14,7 +14,13 @@ The name comes from **QO**-100 and **DA**TV.
 
 ![Four QO-100 broadcasts at once with an RTL-SDR](docs/show-all.png)
 
-<sub>On the air: DG4DUL, F6FKP, G0NYM and M0PIT, received through QO-100 on 28 December 2026. If you are in a picture here and would rather not be, please [open an issue](https://github.com/sozden/QODA/issues) and it will be removed.</sub>
+With a LibreSDR at 10 MS/s nearly the whole transponder is on screen (click a picture to enlarge it):
+
+| Seven broadcasts at once | Six pictures, among them an AV1 test by G3VKV |
+|---|---|
+| [![Seven QO-100 broadcasts at once with a LibreSDR](docs/show-all-libresdr.png)](docs/show-all-libresdr.png) | [![Six QO-100 broadcasts with pictures, one of them in AV1, with a LibreSDR](docs/show-all-libresdr-av1.png)](docs/show-all-libresdr-av1.png) |
+
+<sub>On the air: A71A, DG3DXL, DG4DUL, DH1RK, F1GUQ, F5AJJ, F6FKP, F6HAS, G0NYM, G3VKV, M0PIT, PE1ORG and SP9ACQ, received through QO-100 on 28 December 2026. If you are in a picture here and would rather not be, please [open an issue](https://github.com/sozden/QODA/issues) and it will be removed.</sub>
 
 ## Features
 
@@ -243,7 +249,13 @@ Adı **QO**-100 ve **DA**TV'den gelir.
 
 ![RTL-SDR ile aynı anda dört QO-100 yayını](docs/show-all.png)
 
-<sub>Yayındakiler: DG4DUL, F6FKP, G0NYM ve M0PIT; 28 Aralık 2026'da QO-100 üzerinden alındı. Buradaki bir görüntüde siz varsanız ve yer almak istemiyorsanız [bir issue açın](https://github.com/sozden/QODA/issues), kaldırılır.</sub>
+10 MS/s'de LibreSDR ile transponderin neredeyse tamamı ekranda (büyütmek için resme tıklayın):
+
+| Aynı anda yedi yayın | Altı görüntü; biri G3VKV'nin AV1 denemesi |
+|---|---|
+| [![LibreSDR ile aynı anda yedi QO-100 yayını](docs/show-all-libresdr.png)](docs/show-all-libresdr.png) | [![LibreSDR ile altı QO-100 yayını, biri AV1](docs/show-all-libresdr-av1.png)](docs/show-all-libresdr-av1.png) |
+
+<sub>Yayındakiler: A71A, DG3DXL, DG4DUL, DH1RK, F1GUQ, F5AJJ, F6FKP, F6HAS, G0NYM, G3VKV, M0PIT, PE1ORG ve SP9ACQ; 28 Aralık 2026'da QO-100 üzerinden alındı. Buradaki bir görüntüde siz varsanız ve yer almak istemiyorsanız [bir issue açın](https://github.com/sozden/QODA/issues), kaldırılır.</sub>
 
 
 ### Özellikler
