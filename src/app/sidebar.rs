@@ -2,10 +2,11 @@
 
 use std::path::Path;
 
+use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{self, RichText, vec2};
 
 use super::{QodaApp, RECORDINGS_DIR, ROLLOFFS, WIDEBAND_MIN_RATE};
-use crate::i18n::fill;
+use crate::i18n::{Strings, fill};
 use crate::sdr::{Command, DeviceKind};
 use qoda::sigmf::SAMPLE_BYTES;
 use qoda::ui::{Icon, caption, checkbox, digits, dot, folding_card, freq_tuner, icon_button, list, slider, theme};
@@ -78,17 +79,9 @@ impl QodaApp {
                 if searching {
                     ui.spinner();
                 } else {
-                    ui.menu_button(t.add_address, |ui| {
-                        ui.set_min_width(230.0);
-                        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme().field_line);
-                        let edit = egui::TextEdit::singleline(&mut self.network_input).hint_text(t.network_hint).desired_width(220.0);
-                        let response = ui.add(edit).on_hover_text(t.network_tooltip);
-                        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if ui.button(t.add).clicked() || enter {
-                            self.add_network_device();
-                            ui.close();
-                        }
-                    });
+                    if address_menu(ui, t, &mut self.network_input) {
+                        self.add_network_device();
+                    }
                 }
             });
         });
@@ -321,6 +314,30 @@ impl QodaApp {
     }
 }
 
+/// Button with a box to type a receiver's address in; true when the address is to be added.
+fn address_menu(ui: &mut egui::Ui, t: &Strings, address: &mut String) -> bool {
+    let id = egui::Id::new("network_address");
+    // A menu closes on any click unless told otherwise, also on the one into the text box.
+    let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let (button, menu) = MenuButton::new(t.add_address).config(config).ui(ui, |ui| {
+        ui.set_min_width(230.0);
+        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme().field_line);
+        let edit = egui::TextEdit::singleline(address).id(id).hint_text(t.network_hint).desired_width(220.0);
+        let response = ui.add(edit).on_hover_text(t.network_tooltip);
+        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let add = ui.button(t.add).clicked() || enter;
+        if add {
+            ui.close();
+        }
+        add
+    });
+    // Ready to type as soon as it opens.
+    if button.clicked() && menu.is_some() {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    menu.is_some_and(|m| m.inner)
+}
+
 /// Shows a folder in the system's file manager, making it first if needed.
 pub(super) fn open_folder(folder: &Path) {
     let _ = std::fs::create_dir_all(folder);
@@ -333,4 +350,67 @@ pub(super) fn open_folder(folder: &Path) {
         "xdg-open"
     };
     let _ = std::process::Command::new(program).arg(folder).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Lang;
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2};
+
+    /// The address menu alone in a window, driven by mouse and keyboard.
+    struct Window {
+        ctx: egui::Context,
+        address: String,
+        added: bool,
+        time: f64,
+    }
+
+    impl Window {
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.1;
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0)));
+            let input = egui::RawInput { screen_rect, time: Some(self.time), events, ..Default::default() };
+            let ctx = self.ctx.clone();
+            let _ = ctx.run_ui(input, |ui| self.added |= address_menu(ui, Lang::En.strings(), &mut self.address));
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            for event in [Event::PointerMoved(pos), button(true), button(false)] {
+                self.frame(vec![event]);
+            }
+            self.frame(Vec::new());
+        }
+
+        /// Where the text box is, if the menu is open.
+        fn text_box(&self) -> Option<Rect> {
+            egui::Popup::is_any_open(&self.ctx).then(|| self.ctx.read_response(egui::Id::new("network_address")).unwrap().rect)
+        }
+    }
+
+    #[test]
+    fn an_address_can_be_typed_into_its_menu() {
+        let mut w = Window { ctx: egui::Context::default(), address: String::new(), added: false, time: 0.0 };
+        w.frame(Vec::new());
+        assert!(w.text_box().is_none());
+        w.click(pos2(20.0, 12.0));
+        // Ready to type without another click, and a click into the box leaves the menu open.
+        w.frame(vec![Event::Text("192.168".into())]);
+        let text_box = w.text_box().expect("the menu opens");
+        w.click(text_box.center());
+        assert!(w.text_box().is_some(), "a click into the text box closed the menu");
+        w.frame(vec![Event::Text(".2.1".into())]);
+        assert!(w.address.contains("192.168") && w.address.contains(".2.1") && !w.added);
+        // Enter adds the address and closes the menu.
+        w.frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        w.frame(Vec::new());
+        assert!(w.added && w.text_box().is_none());
+        // A click elsewhere closes it without adding.
+        w.added = false;
+        w.click(pos2(20.0, 12.0));
+        assert!(w.text_box().is_some());
+        w.click(pos2(500.0, 350.0));
+        assert!(w.text_box().is_none() && !w.added);
+    }
 }

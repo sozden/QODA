@@ -12,6 +12,8 @@ All notable changes to QODA are listed here. The format follows
   play as before.
 
 ### Fixed
+- **Add by address** closed as soon as its text box was clicked, so an address could hardly be typed.
+  It stays open now, and is ready to type in when it opens.
 - **Add by address** and QODA TX also take the address of the Pluto's web page (`http://192.168.2.1/`);
   so far no receiver answered there. Such an address saved earlier works now too.
 - **Record IQ** on a slow disk made the broadcasts lose frames, because reading the samples waited for
