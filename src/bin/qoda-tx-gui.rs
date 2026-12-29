@@ -215,11 +215,7 @@ impl TxApp {
         self.save_settings();
         let plan = self.plan();
         let air = self.air(loopback);
-        // A bare address means the network: "192.168.2.1" → "ip:192.168.2.1".
-        let uri = match self.uri.trim() {
-            u if u.contains(':') => u.to_string(),
-            u => format!("ip:{u}"),
-        };
+        let uri = qoda::iio::uri(&self.uri);
         let source = match self.source {
             Source::Pattern => Err(self.call.trim().to_uppercase()),
             Source::File => Ok(PathBuf::from(self.file.trim())),

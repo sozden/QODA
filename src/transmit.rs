@@ -10,7 +10,7 @@ use num_complex::Complex;
 
 use crate::dvbs2::plheader::Pls;
 use crate::dvbs2::tx::{Modulator, NULL_PACKET, Shaper, TS_LEN, TxConfig};
-use crate::iio::IioTx;
+use crate::iio::{self, IioTx};
 
 /// QO-100 wideband transponder: downlink = uplink + this (Hz).
 pub const UPLINK_OFFSET_HZ: f64 = 8_089.5e6;
@@ -542,8 +542,7 @@ pub fn transmit(
     settings.check()?;
     let mut source = AirSource::new(packets, plan, settings.level_dbfs)?;
     let sample_rate = plan.sample_rate(true);
-    // A bare address means the network: "192.168.2.1" → "ip:192.168.2.1".
-    let uri = if uri.contains(':') { uri.to_string() } else { format!("ip:{uri}") };
+    let uri = iio::uri(uri);
     let mut radio = IioTx::open(&uri)?;
     // If the device refuses at its current rate, try again from a rate that needs no FIR.
     if radio.disable_fir().is_err() {

@@ -124,6 +124,21 @@ pub fn library_status() -> Result<(), String> {
     Api::load().map(|_| ())
 }
 
+/// The libiio URI of an address as people type it: "192.168.2.1", "pluto.local" or the address of
+/// the Pluto's web page, "http://192.168.2.1/". URIs such as "ip:192.168.2.1" and "usb:" stay as they are.
+pub fn uri(address: &str) -> String {
+    let address = address.trim();
+    let starts = |prefix: &str| address.get(..prefix.len()).is_some_and(|a| a.eq_ignore_ascii_case(prefix));
+    if ["ip:", "usb:", "serial:", "local:", "xml:"].into_iter().any(starts) {
+        return address.to_string();
+    }
+    let web = ["http://", "https://"].into_iter().find(|p| starts(p));
+    let host = address[web.map_or(0, str::len)..].split('/').next().unwrap_or_default();
+    // The port of a web page is not the one libiio needs.
+    let host = if web.is_some() { host.split(':').next().unwrap_or_default() } else { host };
+    format!("ip:{host}")
+}
+
 /// A Pluto or LibreSDR found by [`discover`].
 pub struct Found {
     pub uri: String,
@@ -572,6 +587,17 @@ impl Drop for IioTx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_is_understood_however_it_is_typed() {
+        for typed in ["192.168.2.1", " 192.168.2.1 ", "http://192.168.2.1", "HTTP://192.168.2.1/", "https://192.168.2.1:80/index.html", "192.168.2.1/", "ip:192.168.2.1"] {
+            assert_eq!(uri(typed), "ip:192.168.2.1", "{typed:?}");
+        }
+        assert_eq!(uri("pluto.local"), "ip:pluto.local");
+        assert_eq!(uri("usb:"), "usb:");
+        assert_eq!(uri("usb:1.2.5"), "usb:1.2.5");
+        assert_eq!(uri("ş"), "ip:ş");
+    }
 
     #[test]
     fn transfers_grow_with_the_sample_rate() {

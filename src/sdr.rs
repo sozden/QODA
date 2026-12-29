@@ -17,7 +17,7 @@ use soapysdr::Direction::Rx;
 
 use qoda::dsp::Spectrum;
 
-use qoda::iio::IioRadio;
+use qoda::iio::{self, IioRadio};
 use qoda::rsp::{self, Rsp};
 use qoda::sigmf::{self, LoopReader};
 
@@ -114,7 +114,7 @@ pub struct DeviceInfo {
 impl DeviceInfo {
     /// A Pluto/LibreSDR on the network; `address` is an IP address or a full libiio URI.
     pub fn network(address: &str) -> Self {
-        let uri = if address.contains(':') { address.to_string() } else { format!("ip:{address}") };
+        let uri = iio::uri(address);
         Self { label: format!("Pluto/LibreSDR ({uri})"), args: uri, kind: DeviceKind::Iio }
     }
 

@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use crate::i18n::Lang;
+use qoda::iio;
 use qoda::ui::Design;
 
 pub struct UserSettings {
@@ -94,6 +95,7 @@ impl UserSettings {
                 "volume" => s.volume = value.trim().parse().unwrap_or(s.volume),
                 "auto_level" => s.auto_level = value.trim() == "1",
                 "muted" => s.muted = value.trim() == "1",
+                "device" if value.trim().starts_with("http") => s.device = Some(iio::uri(value)),
                 "device" => s.device = Some(value.trim().to_string()),
                 "sample_rate_ms" => s.sample_rate_ms = value.trim().parse().unwrap_or(s.sample_rate_ms),
                 "gain_db" => s.gain_db = value.trim().parse().ok(),
@@ -101,7 +103,13 @@ impl UserSettings {
                 "selected_mhz" => s.selected_mhz = value.trim().parse().unwrap_or(s.selected_mhz),
                 "symbol_rate_ks" => s.symbol_rate_ks = value.trim().parse().unwrap_or(s.symbol_rate_ks),
                 "rolloff" => s.rolloff = value.trim().parse().unwrap_or(s.rolloff),
-                "network_device" => s.network_devices.push(value.trim().to_string()),
+                "network_device" => {
+                    // Up to 0.3.0 an address typed as a web page was stored as it was.
+                    let uri = iio::uri(value);
+                    if !s.network_devices.contains(&uri) {
+                        s.network_devices.push(uri);
+                    }
+                }
                 "monitor" => s.monitor = value.trim() == "1",
                 "monitor_host" if !value.trim().is_empty() => s.monitor_host = value.trim().to_string(),
                 "monitor_ts_port" => s.monitor_ts_port = value.trim().parse().unwrap_or(s.monitor_ts_port),
