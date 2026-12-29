@@ -21,6 +21,9 @@ const MAX_PICTURES: usize = 9;
 const SCANS_TO_APPEAR: u32 = 3;
 /// A picture goes this long after its broadcast left the spectrum.
 const GONE_AFTER: Duration = Duration::from_secs(8);
+/// The watched one waits longer, for a broadcast that is about to start or comes back; then another
+/// one that is being decoded takes its place.
+const WATCHED_GONE_AFTER: Duration = Duration::from_secs(30);
 /// Without a lock for this long (seconds), a new symbol rate or frequency measured on the spectrum is tried.
 const NO_LOCK_AFTER: f32 = 6.0;
 const GAP: f32 = 4.0;
@@ -55,6 +58,17 @@ fn other_rate(tried_ks: f32, measured_ks: f32) -> f32 {
     common.filter(|c| *c != tried_ks).unwrap_or(measured_ks)
 }
 
+/// The picture that takes over from a watched broadcast not seen for so long: the one received best.
+/// `decoded` holds the SNR of each picture that is being decoded. With none of them on the air
+/// either (rain, a loose cable), the selection stays where it is.
+fn successor(unseen: Duration, decoded: &[Option<f32>]) -> Option<usize> {
+    if unseen < WATCHED_GONE_AFTER {
+        return None;
+    }
+    let received = decoded.iter().enumerate().filter_map(|(i, snr)| Some((i, (*snr)?)));
+    received.max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+}
+
 impl Tile {
     /// Looks at the decoder's figures without copying them (the constellation is large).
     pub fn read<R>(&self, f: impl FnOnce(&ReceiverStats) -> R) -> R {
@@ -75,6 +89,8 @@ impl Tile {
 pub(super) struct Mosaic {
     pub on: bool,
     pub tiles: Vec<Tile>,
+    /// Last time the watched broadcast was in the spectrum or being decoded.
+    main_seen: Instant,
     /// Signals without a picture yet, and the number of scans in a row they were in.
     candidates: Vec<(Signal, u32)>,
     /// The scan the pictures were last matched with.
@@ -90,6 +106,7 @@ impl Mosaic {
         Self {
             on: false,
             tiles: Vec::new(),
+            main_seen: Instant::now(),
             candidates: Vec::new(),
             scan: 0,
             tuning: ((0.0, 0.0), Instant::now()),
@@ -110,6 +127,7 @@ impl QodaApp {
             self.leave_mosaic();
         } else if self.handle.is_some() {
             self.mosaic.on = true;
+            self.mosaic.main_seen = Instant::now();
             // What is in the spectrum now has been there for a while.
             self.mosaic.candidates = self.signals.iter().map(|s| (s.clone(), SCANS_TO_APPEAR)).collect();
             self.mosaic.scan = self.scans.wrapping_sub(1);
@@ -201,6 +219,8 @@ impl QodaApp {
             }
         }
 
+        changed |= self.leave_lost_broadcast(&signals);
+
         let main = self.watched;
         let is_main = |mhz: f64, rate: f32| main.is_some_and(|(m, r)| same_signal(m, r.max(rate), mhz));
         let mut again = Vec::new();
@@ -248,6 +268,32 @@ impl QodaApp {
         changed
     }
 
+    /// Moves on from a watched broadcast that has left the spectrum, so that its picture does not go
+    /// on searching for ever. True if another one is watched now.
+    fn leave_lost_broadcast(&mut self, signals: &[Signal]) -> bool {
+        let (Some(d), Some((mhz, rate))) = (&self.decoder, self.watched) else { return false };
+        let on_air = signals.iter().any(|s| same_signal(mhz, rate.max(s.symbol_rate_ks), s.mhz));
+        if on_air || lock_state(&d.status.lock().unwrap().stats) == LockState::Decoding {
+            self.mosaic.main_seen = Instant::now();
+            return false;
+        }
+        // A new selection is about to start, or a recording waits for the broadcast to come back.
+        if self.pending_restart.is_some() || self.ts_recorder.progress().is_some() {
+            return false;
+        }
+        let decoded: Vec<_> = self.mosaic.tiles.iter().map(|t| t.read(|s| (lock_state(s) == LockState::Decoding).then_some(s.snr_db))).collect();
+        let next = successor(self.main_last_seen().elapsed(), &decoded);
+        if let Some(i) = next {
+            self.promote(i);
+        }
+        next.is_some()
+    }
+
+    /// A broadcast just selected counts as seen.
+    fn main_last_seen(&self) -> Instant {
+        self.mosaic.main_seen.max(self.watch_started)
+    }
+
     /// Starts the decoder of a picture again; the last frame stays until a new one arrives.
     fn restart_tile(&mut self, ctx: &egui::Context, i: usize) {
         let (mhz, rate, rolloff) = {
@@ -279,6 +325,7 @@ impl QodaApp {
         let (Some(old), Some((mhz, symbol_rate_ks))) = (self.decoder.take(), self.watched) else { return };
         self.stop_ts_recording();
         self.pending_restart = None;
+        let old_seen = self.main_last_seen();
         old.release();
         let new = self.mosaic.tiles.remove(i);
         self.mosaic.tiles.push(Tile {
@@ -289,7 +336,7 @@ impl QodaApp {
             tex: self.video_tex.take(),
             seq: self.video_seq,
             started: self.watch_started,
-            seen: Instant::now(),
+            seen: old_seen,
             tuning: new.tuning,
         });
         (self.selected_mhz, self.symbol_rate_ks, self.rolloff) = (new.mhz, new.symbol_rate_ks, new.rolloff);
@@ -300,6 +347,7 @@ impl QodaApp {
         self.video_tex = new.tex;
         self.video_seq = new.seq;
         self.watch_started = new.started;
+        self.mosaic.main_seen = new.seen;
         self.snr_history.clear();
         self.constellation.clear();
         self.constellation_frame = 0;
@@ -455,6 +503,17 @@ mod tests {
         assert_eq!(next_try(10_496.72, 500.0, 7.0, &s), Some(469.0));
         // Nothing common near it.
         assert_eq!(other_rate(700.0, 710.0), 710.0);
+    }
+
+    #[test]
+    fn a_lost_broadcast_gives_way_to_the_one_received_best() {
+        let long = WATCHED_GONE_AFTER;
+        assert_eq!(successor(long, &[Some(4.1), None, Some(10.2)]), Some(2));
+        // A short fade, or a station about to start.
+        assert_eq!(successor(long / 2, &[Some(4.1), None, Some(10.2)]), None);
+        // Nothing else is received either.
+        assert_eq!(successor(long, &[None, None]), None);
+        assert_eq!(successor(long, &[]), None);
     }
 
     #[test]

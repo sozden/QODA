@@ -6,6 +6,12 @@ All notable changes to QODA are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **Show all**: the picture of the selected broadcast went on searching for ever after its signal had
+  left the spectrum. After 30 seconds the selection, with the sound, now moves to the broadcast
+  received best and the empty picture goes. It stays if nothing else is being received, or while the
+  broadcast is being recorded.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added
