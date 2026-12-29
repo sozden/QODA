@@ -155,7 +155,7 @@ The interface language and the design (Graphite, Studio or Light) can be changed
 
 ### Recordings
 
-**Record IQ** saves the raw samples as SigMF (`.sigmf-data` and `.sigmf-meta`) in the `recordings` folder. **Play an IQ recording** plays one as if it were being received; so does dropping the file on the window. The buttons under the video save a snapshot or the broadcast itself (`.ts`, playable with VLC) in the same folder. An IQ recording can also be decoded offline:
+**Record IQ** saves the raw samples as SigMF (`.sigmf-data` and `.sigmf-meta`) in the `recordings` folder, 4 MB per second for each MS/s (48 MB/s at 12 MS/s). **Play an IQ recording** plays one as if it were being received; so does dropping the file on the window. The buttons under the video save a snapshot or the broadcast itself (`.ts`, playable with VLC) in the same folder. An IQ recording can also be decoded offline:
 
 ```bash
 qoda-analyze recordings/<name>
@@ -391,7 +391,7 @@ Arayüz dili ve tasarımı (Grafit, Stüdyo ya da Aydınlık) sağ üstteki seç
 
 #### Kayıtlar
 
-**IQ kaydet** ham örnekleri `recordings` klasörüne SigMF (`.sigmf-data` ve `.sigmf-meta`) olarak kaydeder. **IQ kaydı oynat** bir kaydı canlı yayın gibi oynatır; dosyayı pencereye bırakmak da aynı işi görür. Videonun altındaki düğmeler anlık görüntüyü ya da yayının kendisini (`.ts`, VLC ile oynar) aynı klasöre kaydeder. IQ kaydı çevrimdışı da çözülebilir:
+**IQ kaydet** ham örnekleri `recordings` klasörüne SigMF (`.sigmf-data` ve `.sigmf-meta`) olarak kaydeder; her MS/s için saniyede 4 MB yer kaplar (12 MS/s'te 48 MB/s). **IQ kaydı oynat** bir kaydı canlı yayın gibi oynatır; dosyayı pencereye bırakmak da aynı işi görür. Videonun altındaki düğmeler anlık görüntüyü ya da yayının kendisini (`.ts`, VLC ile oynar) aynı klasöre kaydeder. IQ kaydı çevrimdışı da çözülebilir:
 
 ```bash
 qoda-analyze recordings/<ad>

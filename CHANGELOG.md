@@ -6,7 +6,15 @@ All notable changes to QODA are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- IQ recordings take half the space (48 instead of 96 MB per second at 12 MS/s): 16-bit integers
+  instead of floating-point samples, which hold everything the receivers deliver. Older recordings
+  play as before.
+
 ### Fixed
+- **Record IQ** on a slow disk made the broadcasts lose frames, because reading the samples waited for
+  the disk. Recordings are now written beside the reception. If the disk still cannot keep up, the
+  recording ends early and says so, instead of having gaps; reception goes on, also after a write error.
 - **Show all**: the picture of the selected broadcast went on searching for ever after its signal had
   left the spectrum. After 30 seconds the selection, with the sound, now moves to the broadcast
   received best and the empty picture goes. It stays if nothing else is being received, or while the

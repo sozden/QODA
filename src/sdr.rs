@@ -4,9 +4,9 @@
 //! samples, computes the spectrum and sends it back as events.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread;
@@ -19,7 +19,7 @@ use qoda::dsp::Spectrum;
 
 use qoda::iio::IioRadio;
 use qoda::rsp::{self, Rsp};
-use qoda::sigmf::LoopReader;
+use qoda::sigmf::{self, LoopReader};
 
 /// Approximate number of spectrum frames produced per second.
 const FRAMES_PER_SECOND: f64 = 25.0;
@@ -232,7 +232,8 @@ pub enum Event {
     Frame(Frame),
     /// Recording in progress; the number of samples written so far.
     Recording { path: PathBuf, samples: u64 },
-    RecordingStopped,
+    /// Everything is on the disk. `too_slow`: the disk could not keep up, so the recording ended early.
+    RecordingStopped { too_slow: bool },
     Error(SdrError),
 }
 
@@ -245,48 +246,51 @@ pub enum SdrError {
     RecordingWrite(String),
 }
 
-/// An open SigMF recording.
+/// A block of samples shared by the decoders, the spectrum and the recording.
+type Block = Arc<Vec<Complex<f32>>>;
+
+/// Blocks (about 40 ms each) that may wait for the disk: 4 s, at 12 MS/s up to 400 MB. A mechanical
+/// disk now and then stops for half a second.
+const RECORDING_QUEUE: usize = 100;
+
+/// A recording in progress. It is written on a thread of its own: while reading the samples waits
+/// for the disk, a network receiver's queue overflows and the broadcasts lose frames.
 struct Recording {
-    path: PathBuf,
-    data: BufWriter<File>,
-    samples: u64,
+    blocks: SyncSender<Block>,
+    too_slow: Arc<AtomicBool>,
 }
 
 impl Recording {
-    fn start(path: PathBuf, sample_rate: f64, rf_hz: f64, if_hz: f64) -> std::io::Result<Self> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let meta = format!(
-            r#"{{
-  "global": {{
-    "core:datatype": "cf32_le",
-    "core:sample_rate": {sample_rate},
-    "core:version": "1.0.0",
-    "core:recorder": "QODA {version}",
-    "core:description": "QO-100 DATV IQ recording, LNB output IF {if_mhz:.6} MHz"
-  }},
-  "captures": [
-    {{ "core:sample_start": 0, "core:frequency": {rf_hz} }}
-  ],
-  "annotations": []
-}}
-"#,
-            version = env!("CARGO_PKG_VERSION"),
-            if_mhz = if_hz / 1e6,
-        );
-        std::fs::write(path.with_extension("sigmf-meta"), meta)?;
-        let data = BufWriter::new(File::create(path.with_extension("sigmf-data"))?);
-        Ok(Self { path, data, samples: 0 })
+    fn start<W: Write + Send + 'static>(path: PathBuf, mut writer: sigmf::Writer<W>, events: Sender<Event>, notify: Arc<Notify>) -> Self {
+        let (blocks, queue) = mpsc::sync_channel::<Block>(RECORDING_QUEUE);
+        let too_slow = Arc::new(AtomicBool::new(false));
+        let cut = Arc::clone(&too_slow);
+        thread::spawn(move || {
+            for block in queue {
+                if let Err(e) = writer.write(&block) {
+                    let _ = events.send(Event::Error(SdrError::RecordingWrite(e.to_string())));
+                    notify();
+                    return;
+                }
+                let _ = events.send(Event::Recording { path: path.clone(), samples: writer.samples() });
+            }
+            let _ = events.send(Event::RecordingStopped { too_slow: cut.load(Ordering::Relaxed) });
+            notify();
+        });
+        Self { blocks, too_slow }
     }
 
-    fn write(&mut self, samples: &[Complex<f32>]) -> std::io::Result<()> {
-        for s in samples {
-            self.data.write_all(&s.re.to_le_bytes())?;
-            self.data.write_all(&s.im.to_le_bytes())?;
+    /// Hands a block to the disk without waiting for it. False if the recording has ended: the disk
+    /// failed or is too slow. What it has so far is kept, without gaps.
+    fn write(&self, samples: &Block) -> bool {
+        match self.blocks.try_send(Arc::clone(samples)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.too_slow.store(true, Ordering::Relaxed);
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
         }
-        self.samples += samples.len() as u64;
-        Ok(())
     }
 }
 
@@ -525,6 +529,12 @@ impl Radio {
     }
 }
 
+/// Creates the two files of a SigMF recording.
+fn create_recording(path: &Path, sample_rate: f64, rf_hz: f64, if_hz: f64) -> std::io::Result<sigmf::Writer<File>> {
+    let description = format!("QO-100 DATV IQ recording, LNB output IF {:.6} MHz", if_hz / 1e6);
+    sigmf::Writer::create(path, sample_rate, rf_hz, &description)
+}
+
 /// Closes the device and opens it again with all settings. Used when the device rejects
 /// a setting while streaming: over USB/IP (WSL) the RTL-SDR stalls every control transfer
 /// once streaming has started, but opening it with the new settings still works.
@@ -543,9 +553,10 @@ fn run(
     let mut radio = Radio::open(device, &s)?;
     // The spectrum is computed on its own thread: at 12 MS/s it takes long enough for a network
     // receiver's queue to overflow if reading waits for it.
-    let (to_spectrum, blocks) = mpsc::sync_channel::<(Arc<Vec<Complex<f32>>>, Frame)>(2);
+    let (to_spectrum, blocks) = mpsc::sync_channel::<(Block, Frame)>(2);
     let fft_size = s.fft_size;
     let frame_events = events.clone();
+    let frame_notify = Arc::clone(&notify);
     thread::spawn(move || {
         let mut spectrum = Spectrum::new(fft_size);
         for (samples, mut frame) in blocks {
@@ -553,18 +564,12 @@ fn run(
             if frame_events.send(Event::Frame(frame)).is_err() {
                 return;
             }
-            notify();
+            frame_notify();
         }
     });
     let mut meter = RateMeter::new();
     let mut recording: Option<Recording> = None;
     let mut taps: Vec<IqTap> = Vec::new();
-    let stop_recording = |rec: &mut Option<Recording>| {
-        if let Some(mut r) = rec.take() {
-            let _ = r.data.flush();
-            let _ = events.send(Event::RecordingStopped);
-        }
-    };
 
     loop {
         loop {
@@ -575,7 +580,7 @@ fn run(
                         radio = reopen(radio, device, &s)?;
                     }
                     // Recording metadata holds a single frequency; close the recording when the frequency changes.
-                    stop_recording(&mut recording);
+                    recording = None;
                 }
                 Ok(Command::Gain(g)) => {
                     s.gain = g;
@@ -585,22 +590,23 @@ fn run(
                 }
                 Ok(Command::SampleRate(rate)) => {
                     s.sample_rate = rate;
-                    stop_recording(&mut recording);
+                    recording = None;
                     if radio.set_sample_rate(rate).is_err() {
                         radio = reopen(radio, device, &s)?;
                     }
                     meter = RateMeter::new();
                 }
                 Ok(Command::StartRecording { path, rf_hz }) => {
-                    stop_recording(&mut recording);
-                    match Recording::start(path, s.sample_rate, rf_hz, s.if_hz) {
-                        Ok(r) => recording = Some(r),
+                    recording = None;
+                    match create_recording(&path, s.sample_rate, rf_hz, s.if_hz) {
+                        Ok(writer) => recording = Some(Recording::start(path, writer, events.clone(), Arc::clone(&notify))),
                         Err(e) => {
                             let _ = events.send(Event::Error(SdrError::RecordingOpen(e.to_string())));
                         }
                     }
                 }
-                Ok(Command::StopRecording) => stop_recording(&mut recording),
+                // What is still queued is written before the end is reported.
+                Ok(Command::StopRecording) => recording = None,
                 Ok(Command::IqTaps(t)) => taps = t,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
@@ -625,16 +631,8 @@ fn run(
             }
             Err(TrySendError::Disconnected(_)) => false,
         });
-        if let Some(r) = &mut recording {
-            match r.write(&samples) {
-                Ok(()) => {
-                    let _ = events.send(Event::Recording { path: r.path.clone(), samples: r.samples });
-                }
-                Err(e) => {
-                    recording = None;
-                    let _ = events.send(Event::Error(SdrError::RecordingWrite(e.to_string())));
-                }
-            }
+        if recording.as_ref().is_some_and(|r| !r.write(&samples)) {
+            recording = None;
         }
 
         let frame = Frame {
@@ -653,6 +651,56 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk that takes this long for each block.
+    struct SlowDisk(Duration);
+
+    impl Write for SlowDisk {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            thread::sleep(self.0);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Records up to `count` blocks; returns how many it took, how long handing them over lasted,
+    /// the samples on the disk and whether the disk was found too slow.
+    fn record(disk: Duration, count: usize) -> (usize, Duration, u64, bool) {
+        let (events, received) = mpsc::channel();
+        let recording = Recording::start(PathBuf::new(), sigmf::Writer::new(SlowDisk(disk)), events, Arc::new(|| ()));
+        let block: Block = Arc::new(vec![Complex::default(); 10]);
+        let start = Instant::now();
+        let taken = (0..count).take_while(|_| recording.write(&block)).count();
+        let duration = start.elapsed();
+        drop(recording);
+        let (mut written, mut cut) = (0, None);
+        for event in received {
+            match event {
+                Event::Recording { samples, .. } => written = samples,
+                Event::RecordingStopped { too_slow } => cut = Some(too_slow),
+                _ => panic!("unexpected event"),
+            }
+        }
+        (taken, duration, written, cut.expect("the end is reported"))
+    }
+
+    #[test]
+    fn recording_never_waits_for_the_disk_and_writes_what_is_queued() {
+        let (taken, duration, written, too_slow) = record(Duration::from_millis(20), 30);
+        assert_eq!((taken, written, too_slow), (30, 300, false));
+        // The disk needs 600 ms for them.
+        assert!(duration < Duration::from_millis(300), "waited {duration:?}");
+    }
+
+    #[test]
+    fn recording_ends_without_a_gap_when_the_disk_is_too_slow() {
+        let (taken, _, written, too_slow) = record(Duration::from_millis(5), 10 * RECORDING_QUEUE);
+        assert!(too_slow && taken >= RECORDING_QUEUE && taken < 10 * RECORDING_QUEUE);
+        assert_eq!(written, taken as u64 * 10);
+    }
 
     /// SigMF recording from a real SoapySDR device (for development):
     /// `QODA_CAPTURE="driver=hackrf" QODA_CAPTURE_OUT=path QODA_RATE=10e6 QODA_IF=745.25e6 QODA_RF=10495.25e6
@@ -682,10 +730,7 @@ mod tests {
         let rms = (buf.iter().map(|z| z.norm_sqr()).sum::<f32>() / buf.len() as f32).sqrt();
         let peak = buf.iter().map(|z| z.re.abs().max(z.im.abs())).fold(0.0, f32::max);
         println!("RMS {rms:.4}, tepe {peak:.4}");
-        let path = std::path::PathBuf::from(out);
-        let mut rec = Recording::start(path, rate, rf_hz, if_hz).unwrap();
-        rec.write(&buf).unwrap();
-        rec.data.flush().unwrap();
+        create_recording(Path::new(&out), rate, rf_hz, if_hz).unwrap().write(&buf).unwrap();
     }
 }
 
@@ -735,8 +780,6 @@ mod radio_tests {
         }
         let peak = buf.iter().map(|z| z.re.abs().max(z.im.abs())).fold(0.0, f32::max);
         println!("{kind:?} {} MS/s, gain {gain} dB, peak {peak:.3}", rate / 1e6);
-        let mut rec = Recording::start(std::path::PathBuf::from(out), rate, rf, s.if_hz).unwrap();
-        rec.write(&buf).unwrap();
-        rec.data.flush().unwrap();
+        create_recording(Path::new(&out), rate, rf, s.if_hz).unwrap().write(&buf).unwrap();
     }
 }

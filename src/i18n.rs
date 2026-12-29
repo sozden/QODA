@@ -235,6 +235,7 @@ pub struct Strings {
     pub status_no_answer: &'static str,
     /// {} = file path
     pub status_saved: &'static str,
+    pub status_saved_in_part: &'static str,
     /// {} = error
     pub status_error: &'static str,
     pub status_recording_open: &'static str,
@@ -399,6 +400,7 @@ pub static EN: Strings = Strings {
     status_searching: "Looking for receivers…",
     status_no_answer: "No receiver answers at {}, and none was found in the network. Check its power and cable.",
     status_saved: "Recording saved: {}",
+    status_saved_in_part: "The disk is too slow for this sample rate, so the recording was ended early: {}",
     status_error: "Error: {}",
     status_recording_open: "Could not open the recording: {}",
     status_recording_write: "Could not write the recording: {}",
@@ -561,6 +563,7 @@ pub static TR: Strings = Strings {
     status_searching: "Alıcılar aranıyor…",
     status_no_answer: "{} adresinde yanıt veren alıcı yok, ağda da bulunamadı. Alıcının beslemesini ve kablosunu kontrol edin.",
     status_saved: "Kayıt kaydedildi: {}",
+    status_saved_in_part: "Disk bu örnekleme hızına yetişemediği için kayıt erken bitirildi: {}",
     status_error: "Hata: {}",
     status_recording_open: "Kayıt açılamadı: {}",
     status_recording_write: "Kayıt yazılamadı: {}",

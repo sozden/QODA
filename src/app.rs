@@ -84,6 +84,8 @@ enum Status {
     Opened(String),
     Stopped,
     Saved(PathBuf),
+    /// The disk was too slow; the recording holds what was received until then.
+    SavedInPart(PathBuf),
     /// Receivers are being looked for.
     Searching,
     Error(SdrError),
@@ -386,6 +388,7 @@ impl QodaApp {
             Status::Stopped => t.status_stopped.to_string(),
             Status::Searching => t.status_searching.to_string(),
             Status::Saved(path) => fill(t.status_saved, &[&path.display()]),
+            Status::SavedInPart(path) => fill(t.status_saved_in_part, &[&path.display()]),
             Status::Error(SdrError::Device(e)) => fill(t.status_error, &[e]),
             Status::Error(SdrError::RecordingOpen(e)) => fill(t.status_recording_open, &[e]),
             Status::Error(SdrError::RecordingWrite(e)) => fill(t.status_recording_write, &[e]),
@@ -986,16 +989,22 @@ impl QodaApp {
             match ev {
                 Event::Frame(f) => newest = Some(f),
                 Event::Recording { path, samples } => self.recording = Some((path, samples)),
-                Event::RecordingStopped => {
+                Event::RecordingStopped { too_slow } => {
                     if let Some((path, _)) = self.recording.take() {
-                        saved = Some(path);
+                        saved = Some((path, too_slow));
                     }
+                }
+                // Reception goes on without the recording.
+                Event::Error(e @ (SdrError::RecordingOpen(_) | SdrError::RecordingWrite(_))) => {
+                    self.recording = None;
+                    self.status = Status::Error(e);
                 }
                 Event::Error(e) => error = Some(e),
             }
         }
-        if let Some(path) = saved {
-            self.status = Status::Saved(path.with_extension("sigmf-data"));
+        if let Some((path, too_slow)) = saved {
+            let path = path.with_extension("sigmf-data");
+            self.status = if too_slow { Status::SavedInPart(path) } else { Status::Saved(path) };
             self.list_recordings();
         }
         if let Some(e) = error {

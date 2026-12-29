@@ -1,7 +1,7 @@
-//! Reading SigMF recordings (cf32_le and ci16_le).
+//! Reading SigMF recordings (cf32_le and ci16_le) and writing them (ci16_le).
 
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use num_complex::Complex;
@@ -76,6 +76,69 @@ impl LoopReader {
     }
 }
 
+/// Bytes of one sample in the recordings written here.
+pub const SAMPLE_BYTES: usize = 4;
+
+/// Writes a recording. 16-bit integers hold what the receivers deliver (their converters have 8 to
+/// 14 bits) in half the space of floating-point samples.
+pub struct Writer<W> {
+    data: W,
+    bytes: Vec<u8>,
+    samples: u64,
+}
+
+impl Writer<File> {
+    /// Creates `path` with the extensions `.sigmf-meta` and `.sigmf-data`, and its folder if needed.
+    pub fn create(path: &Path, sample_rate: f64, frequency: f64, description: &str) -> io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let meta = format!(
+            r#"{{
+  "global": {{
+    "core:datatype": "ci16_le",
+    "core:sample_rate": {sample_rate},
+    "core:version": "1.0.0",
+    "core:recorder": "QODA {version}",
+    "core:description": "{description}"
+  }},
+  "captures": [
+    {{ "core:sample_start": 0, "core:frequency": {frequency} }}
+  ],
+  "annotations": []
+}}
+"#,
+            version = env!("CARGO_PKG_VERSION"),
+        );
+        std::fs::write(path.with_extension("sigmf-meta"), meta)?;
+        Ok(Self::new(File::create(path.with_extension("sigmf-data"))?))
+    }
+}
+
+impl<W: Write> Writer<W> {
+    pub fn new(data: W) -> Self {
+        Self { data, bytes: Vec::new(), samples: 0 }
+    }
+
+    pub fn write(&mut self, samples: &[Complex<f32>]) -> io::Result<()> {
+        // Converting a float to an integer keeps it within the integer's range.
+        let part = |v: f32| ((v * 32768.0).round() as i16).to_le_bytes();
+        self.bytes.clear();
+        for s in samples {
+            self.bytes.extend_from_slice(&part(s.re));
+            self.bytes.extend_from_slice(&part(s.im));
+        }
+        self.data.write_all(&self.bytes)?;
+        self.samples += samples.len() as u64;
+        Ok(())
+    }
+
+    /// Samples written so far.
+    pub fn samples(&self) -> u64 {
+        self.samples
+    }
+}
+
 struct Head {
     sample_rate: f64,
     frequency: f64,
@@ -126,6 +189,25 @@ mod tests {
         assert_eq!(number(meta, "core:sample_rate"), Some(2_400_000.0));
         assert_eq!(number(meta, "core:frequency"), Some(10_491_518_750.32));
         assert_eq!(number(meta, "core:missing"), None);
+    }
+
+    #[test]
+    fn a_12_bit_receiver_is_recorded_exactly() {
+        let base = std::env::temp_dir().join(format!("qoda-write-{}", std::process::id()));
+        let samples: Vec<Complex<f32>> = (-2048..2048).map(|i| Complex::new(i as f32 / 2048.0, -i as f32 / 2048.0)).collect();
+        let mut writer = Writer::create(&base, 12e6, 10_495_100_000.0, "test").unwrap();
+        writer.write(&samples).unwrap();
+        assert_eq!(writer.samples(), 4096);
+        drop(writer);
+        let size = std::fs::metadata(base.with_extension("sigmf-data")).unwrap().len();
+        let back = read(&base, None).unwrap();
+        let _ = std::fs::remove_file(base.with_extension("sigmf-meta"));
+        let _ = std::fs::remove_file(base.with_extension("sigmf-data"));
+        assert_eq!(size, 4096 * SAMPLE_BYTES as u64);
+        assert_eq!((back.sample_rate, back.frequency), (12e6, 10_495_100_000.0));
+        // +1.0 does not fit; the largest value takes its place.
+        assert_eq!(back.samples[0], Complex::new(-1.0, 32767.0 / 32768.0));
+        assert_eq!(back.samples[1..], samples[1..]);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use eframe::egui::{self, RichText, vec2};
 use super::{QodaApp, RECORDINGS_DIR, ROLLOFFS, WIDEBAND_MIN_RATE};
 use crate::i18n::fill;
 use crate::sdr::{Command, DeviceKind};
+use qoda::sigmf::SAMPLE_BYTES;
 use qoda::ui::{Icon, caption, checkbox, digits, dot, folding_card, freq_tuner, icon_button, list, slider, theme};
 
 /// QO-100 wideband transponder: downlink = uplink + this (MHz); 2401.5 MHz → 10491 MHz.
@@ -282,7 +283,7 @@ impl QodaApp {
         });
         if let Some((_, samples)) = &self.recording {
             let seconds = *samples as f64 / (self.sample_rate_ms * 1e6);
-            let mb = *samples as f64 * 8.0 / 1e6;
+            let mb = *samples as f64 * SAMPLE_BYTES as f64 / 1e6;
             ui.horizontal(|ui| {
                 dot(ui, theme().bad);
                 ui.label(RichText::new(format!("{seconds:.1} s · {mb:.0} MB")).color(theme().bad));
